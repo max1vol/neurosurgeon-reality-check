@@ -1,6 +1,8 @@
 # Neurosurgeon Reality Check policy
 
-This schema-v3 policy uses the public UR12e and Robotiq 2F-140 cell. It compares side-camera images with the supplied goal, reconstructs visible fastener candidates with the wrist camera, and plans bounded joint deltas. It moves the wrist camera to a survey pose when the parked view lacks enough information.
+This schema-v3 policy uses the public UR12e and Robotiq 2F-140 cell. It compares camera images with the supplied goal, fits the visible bolt and nut silhouettes across views, and plans bounded joint deltas. It moves the wrist camera to a survey pose when the parked view lacks enough information.
+
+The fixture controller turns nuts from their edge and uses the measured gripper opening to refine their alignment immediately before release. It sets leaning bolts down on their side and takes another camera reading before insertion. It can also relocate a far bolt when its direct insertion path exceeds the arm envelope.
 
 The checkpoint contains motion priors fitted from the organizers’ real-arm demonstrations and a bolt-pose classifier trained on rendered public simulator scenes. The priors control lift clearance, transport speed, and grasp dwell. The policy is designed around the public tray and bolt-and-nut fixture instructions. Unknown instructions and unconfirmed targets result in holding position after a survey. It runs on CPU without a GPT, GR00T, or Modal credential.
 
@@ -39,4 +41,11 @@ python -m rc_runner.practice --engine http://127.0.0.1:8090 \
 
 Use the contestant bundle’s Docker practice launcher to verify the judged image and record its pinned provenance. Retain the one-hour team slot for a verified revision. See the [official contestant pack](https://w3joe.github.io/reality-check/reality-check-contestant-pack.zip) for the image and packaging rules.
 
-The fixture task is still experimental. The controller needs consistent bolt insertion, flat nut seating from edge starts, and validation across public starts before a scored submission.
+Run the faster fixture probe with the organizer’s engine on the Python import path. The probe uses simulator geometry only to report which final measurements limit the score. The policy gets its normal camera and gripper observations.
+
+```sh
+RC_WEIGHTS_DIR="$PWD/weights" PYTHONPATH="$PWD/rc_sdk:/path/to/pack/engine" \
+  python scripts/score_fixture.py --seeds 60 61 62 63 64 65 66 67 --output .practice/fixture.json
+```
+
+Fixture accuracy is still sensitive to camera occlusion and to how the part settles after release. Use unused public starts to check a revision before attempting the leaderboard.
