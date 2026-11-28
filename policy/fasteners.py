@@ -44,7 +44,16 @@ def requested_skills(instruction, parts):
         if "bolt" in text and part.span >= .058:
             return [("bolt", "bolt_to_tray", part, TRAY)]
         return []
-    if len(parts) != 2 or "bolt" not in text or "nut" not in text or "pocket" not in text:
+    if not all(term in text for term in ("bolt", "nut", "pocket")):
+        return []
+    if len(parts) == 1:
+        part = parts[0]
+        if .039 < part.width < .069 and part.span < part.width * 1.5:
+            return [("nut", "nut_to_fixture", part, NUT_POCKET)]
+        if .018 < part.width < .037 and .045 < part.span < .086 and part.span > part.width * 1.6:
+            return [("bolt", "bolt_to_fixture", part, SMALL_BORE)]
+        return []
+    if len(parts) != 2:
         return []
     bolt, nut = sorted(parts, key=lambda part: part.span / max(part.width, .006), reverse=True)
     if bolt.span < .040 or nut.width < .022:
@@ -211,7 +220,7 @@ class FastenerPolicy(Policy):
                     relative = (part.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
                     if relative[0] < .178 and abs(relative[1]) < .13:
                         continue
-                    tilts = (.49, .68, .36)
+                    tilts = (.49, .68, .36, .87)
                 elif kind == "bolt" and abs(part.axis[2]) > .60:
                     tilts = (.87, .70, 0.)
                 else:

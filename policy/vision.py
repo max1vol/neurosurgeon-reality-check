@@ -183,7 +183,7 @@ class Part:
     asymmetry: float
 
 
-def flat_parts(mask, camera, height):
+def flat_parts(mask, camera, height, min_y):
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
     parts = []
     for label in range(1, count):
@@ -194,7 +194,7 @@ def flat_parts(mask, camera, height):
         if not np.isfinite(points).all():
             continue
         p, w, angle = cv2.minAreaRect(points[:, :2].astype(np.float32))
-        if not .47 < p[0] < .92 or not -.447 < p[1] < .05 or min(w) < .010 or max(w) > .20:
+        if not .47 < p[0] < .92 or not min_y < p[1] < .05 or min(w) < .010 or max(w) > .20:
             continue
         theta = radians(angle) + (pi / 2 if w[1] > w[0] else 0.)
         axis = np.array([np.cos(theta), np.sin(theta), 0.])
@@ -247,12 +247,15 @@ def locate(obs, initial_right=None, pose_model=None):
     washer = "washer" in instruction and "tray" in instruction
     fixture_task = "bolt" in instruction and "nut" in instruction and "pocket" in instruction
     height = .003 if washer else .016 if fixture_task else .024
-    tripod_flat = flat_parts(right_mask, tripod, height)
-    wrist_flat = flat_parts(wrist_mask, wrist_cam, height)
+    min_y = -.525 if fixture_task else -.447
+    tripod_flat = flat_parts(right_mask, tripod, height, min_y)
+    wrist_flat = flat_parts(wrist_mask, wrist_cam, height, min_y)
     flat = match_flat(tripod_flat, wrist_flat)
     if washer:
         washers = [p for p in flat if .035 < p.span < .097 and p.width > .021]
         return pose, washers[:1]
+    if fixture_task:
+        return pose, flat[:2] if initial_right is not None else []
 
     wrist_visible = mask_at(cv2.dilate(right_mask.astype(np.uint8), None, iterations=3).astype(bool),
                             tripod.project(GRID))
@@ -285,10 +288,6 @@ def locate(obs, initial_right=None, pose_model=None):
         parts.append(Part(center, axis, width, span, float(cloud[:, 2].min()),
                           float(cloud[:, 2].max()), float(positive - negative)))
     parts.sort(key=lambda p: p.span * p.width, reverse=True)
-    if fixture_task:
-        if initial_right is None:
-            return pose, []
-        return pose, flat[:2]
     if "bolt" in instruction and "tray" in instruction:
         if pose_model is not None and flat and tripod_flat and parts:
             upright = pose_model(bolt_pose_features(flat[0], tripod_flat[0], parts[0]))
