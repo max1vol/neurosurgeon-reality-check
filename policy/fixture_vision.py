@@ -151,7 +151,8 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
                             match = min(sized, key=lambda s: np.linalg.norm(s.center - centroid))
                             if np.linalg.norm(match.center - centroid) < 15.:
                                 pairs.append((other, match))
-                    if camera is survey_camera and len(pairs) == 1:
+                    if (camera is survey_camera and len(pairs) == 1
+                            and (staged is None or np.linalg.norm(center[:2] - staged[0]) > .065)):
                         continue
 
                     def residual(params):

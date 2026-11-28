@@ -2,7 +2,7 @@
 
 This schema-v3 policy uses the public UR12e and Robotiq 2F-140 cell. It compares camera images with the supplied goal, fits the visible bolt and nut silhouettes across views, and plans bounded joint deltas. It moves the wrist camera to a survey pose when the parked view lacks enough information.
 
-The fixture controller turns nuts from their edge and uses the measured gripper opening to refine their alignment immediately before release. It sets leaning bolts down on their side and takes another camera reading before insertion. It can also relocate a far bolt when its direct insertion path exceeds the arm envelope.
+The fixture controller turns nuts from their edge and uses the measured gripper opening to refine their alignment immediately before release. It narrows the jaws for edge grasps close to the fixture. It sets leaning bolts down on their side and takes another camera reading before insertion, with a second survey when the parked views miss the staged bolt. It can also relocate a far bolt when its direct insertion path exceeds the arm envelope.
 
 The checkpoint contains motion priors fitted from the organizers’ real-arm demonstrations and a bolt-pose classifier trained on rendered public simulator scenes. The priors control lift clearance, transport speed, and grasp dwell. The policy is designed around the public tray and bolt-and-nut fixture instructions. Unknown instructions and unconfirmed targets result in holding position after a survey. It runs on CPU without a GPT, GR00T, or Modal credential.
 

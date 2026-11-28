@@ -205,14 +205,14 @@ def rotation_between(source, target):
     return Rotation.from_rotvec(axis * (angle / length)).as_matrix()
 
 
-def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True):
+def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1.):
     builder = PathBuilder(q)
     above = pick + [.0, .0, .077]
     transit_height = max(.132, release[2] + .055, above[2])
     source_clear = np.array([*pick[:2], transit_height])
     goal_clear = np.array([*release[:2], transit_height])
-    builder.pose(above, grip_rot, 1., speed)
-    builder.line(pick, grip_rot, 1., .105)
+    builder.pose(above, grip_rot, approach_open, speed)
+    builder.line(pick, grip_rot, approach_open, .105)
     builder.target(builder.q, 0., dwell, speed)
     builder.line(source_clear, grip_rot, 0., .16)
     builder.line(goal_clear, drop_rot, 0., speed)
@@ -230,7 +230,12 @@ def build_nut_path(q, fixture, source, motion, park=True):
     seat_yaw = fixture[2] + pi / 2
     initial = frames(q)[5]
     normal = source.rotation[:, 2]
+    approach_open = 1.
     if source.mode == "edge_nut":
+        local = (source.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
+        block = np.clip(local, [-.026, -.115], [.125, .115])
+        if np.linalg.norm(local - block) < .085:
+            approach_open = .62
         if normal[0] < 0:
             normal = -normal
         closing = np.cross(normal, UP)
@@ -251,7 +256,8 @@ def build_nut_path(q, fixture, source, motion, park=True):
         pick = source.center - pick_depth * grip[:, 2]
         release = target - release_depth * drop[:, 2]
         try:
-            path = transfer(q, pick, grip, release, drop, motion["close_steps"], .77, .23, park)
+            path = transfer(q, pick, grip, release, drop, motion["close_steps"], .77, .23,
+                            park=park, approach_open=approach_open)
         except ValueError:
             continue
         if source.mode == "edge_nut":
@@ -381,14 +387,9 @@ class FastenerPolicy(Policy):
             bolt = sources.get("bolt")
             far_bolt = bolt is not None and bolt.center[1] < -.44 and bolt.error > 1.65
             if fixture is not None and (len(sources) < 2 or far_bolt):
-                builder = PathBuilder(self.commanded)
-                try:
-                    builder.pose(np.array([.80, -.24, .255]), frames(HOME)[5], 1., .21, 8)
-                except ValueError:
-                    pass
-                else:
-                    self.fixture_scan = (obs["images"].copy(), fixture, sources)
-                    return builder.moves
+                survey = self.survey_fixture(obs, fixture, sources)
+                if survey:
+                    return survey
             moves = self.fixture_moves(fixture, sources)
             if moves:
                 return moves
@@ -414,6 +415,15 @@ class FastenerPolicy(Policy):
                     moves.extend(path)
                     break
         return moves
+
+    def survey_fixture(self, obs, fixture, sources, staged=None):
+        builder = PathBuilder(self.commanded)
+        try:
+            builder.pose(np.array([.80, -.24, .255]), frames(HOME)[5], 1., .21, 8)
+        except ValueError:
+            return []
+        self.fixture_scan = (obs["images"].copy(), fixture, sources, staged)
+        return builder.moves
 
     def fixture_moves(self, fixture, sources):
         moves = []
@@ -475,26 +485,34 @@ class FastenerPolicy(Policy):
             self.commanded += delta
             return action(delta, self.gripper)
         if self.index >= len(self.moves) and self.fixture_scan is not None:
-            images, fixture, sources = self.fixture_scan
+            images, fixture, sources, staged = self.fixture_scan
             self.fixture_scan = None
-            _, other = locate_fixture_sources(obs, parked_images=images)
+            _, other = locate_fixture_sources(obs, staged, parked_images=images)
             for kind, estimate in other.items():
                 if kind not in sources or estimate.error < sources[kind].error:
                     sources[kind] = estimate
-            self.moves = self.fixture_moves(fixture, sources)
+            if staged is None:
+                self.moves = self.fixture_moves(fixture, sources)
+            elif "bolt" in sources:
+                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion, staged=True)
+            else:
+                self.moves = []
             self.index = 0
         if self.index >= len(self.moves) and self.initial_right is not None:
             self.moves = self.plan(obs, self.initial_right)
             self.initial_right = None
             self.index = 0
         if self.index >= len(self.moves) and self.staged_bolt is not None:
-            fixture, sources = locate_fixture_sources(obs, self.staged_bolt)
+            staged = self.staged_bolt
+            fixture, sources = locate_fixture_sources(obs, staged)
             self.staged_bolt = None
             self.fixture_scan = None
             self.moves = []
             self.index = 0
             if "bolt" in sources:
                 self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion, staged=True)
+            elif fixture is not None:
+                self.moves = self.survey_fixture(obs, fixture, {}, staged)
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
@@ -519,6 +537,7 @@ class FastenerPolicy(Policy):
             self.moves.clear()
             self.initial_right = None
             self.staged_bolt = None
+            self.fixture_scan = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
