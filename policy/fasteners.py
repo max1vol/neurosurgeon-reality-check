@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import locate_fixture_sources
-from .vision import fixture_transform, locate
+from .vision import fixture_transform, locate, wrist_camera
 
 TRAY = (-.0735, 0.)
 SMALL_BORE = (.0072, .0035)
@@ -29,6 +29,17 @@ class NutRelease:
     depth: float
     seat_yaw: float
     replace_count: int
+    finish: np.ndarray
+    park: bool
+    corner_aperture: float
+
+
+@dataclass(frozen=True)
+class NutStage:
+    fixture: np.ndarray
+    center: np.ndarray
+    remaining: list["Waypoint"]
+    parked_images: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -205,6 +216,12 @@ def rotation_between(source, target):
     return Rotation.from_rotvec(axis * (angle / length)).as_matrix()
 
 
+def fixture_clearance(fixture, xy):
+    local = (xy - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
+    block = np.clip(local, [-.026, -.115], [.125, .115])
+    return np.linalg.norm(local - block, axis=-1)
+
+
 def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1.):
     builder = PathBuilder(q)
     above = pick + [.0, .0, .077]
@@ -232,9 +249,7 @@ def build_nut_path(q, fixture, source, motion, park=True):
     normal = source.rotation[:, 2]
     approach_open = 1.
     if source.mode == "edge_nut":
-        local = (source.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
-        block = np.clip(local, [-.026, -.115], [.125, .115])
-        if np.linalg.norm(local - block) < .085:
+        if fixture_clearance(fixture, source.center[:2]) < .085:
             approach_open = .62
         if normal[0] < 0:
             normal = -normal
@@ -260,20 +275,63 @@ def build_nut_path(q, fixture, source, motion, park=True):
                             park=park, approach_open=approach_open)
         except ValueError:
             continue
-        if source.mode == "edge_nut":
-            cut = path.release_start
-            switch = NutRelease(target, release_depth, seat_yaw, len(path.moves) - cut)
-            path.moves[cut] = replace(path.moves[cut], nut_release=switch)
+        cut = path.release_start
+        corner_aperture = .378 if source.mode == "edge_nut" else .394
+        switch = NutRelease(target, release_depth, seat_yaw, len(path.moves) - cut, path.q, park, corner_aperture)
+        path.moves[cut] = replace(path.moves[cut], nut_release=switch)
         return path.moves
     return []
 
 
+def tip_nut(q, fixture, source):
+    direction = source.rotation[:, 2].copy()
+    direction[2] = 0.
+    direction /= np.linalg.norm(direction)
+    if direction[:2] @ (source.center[:2] - fixture[:2]) < 0:
+        direction *= -1.
+    center = source.center[:2] + .036 * direction[:2]
+    # Keep a flattened nut within the camera views' reliable pickup area.
+    if center[0] > .86:
+        return [], None
+    # Allow room for both the closed pads and the nut as it falls away.
+    stroke = source.center[:2] + np.linspace(-.046, .055, 9)[:, None] * direction[:2]
+    if np.min(fixture_clearance(fixture, stroke)) < .030:
+        return [], None
+    pose = source.center + (.017 + FINGERTIP_OFFSET) * UP
+    start = pose - .046 * direction
+    end = pose + .009 * direction
+    above = np.array([0., 0., .085])
+    palm, rotation = frames(q)[4:]
+    grip = yaw_for_opening(direction, rotation)
+    builder = PathBuilder(q)
+    try:
+        if palm[2] < .13:
+            builder.line(np.array([*palm[:2], .13]), rotation, .02, .16)
+        builder.pose(start + above, grip, .02, .19)
+        builder.line(start, grip, .02, .105)
+        builder.line(end, grip, .02, .035)
+        builder.line(end + above, grip, .02, .12)
+        builder.target(HOME, 1., 10, .20)
+    except ValueError:
+        return [], None
+    return builder.moves, center
+
+
+def survey_moves(q, palm):
+    builder = PathBuilder(q)
+    try:
+        builder.pose(palm, frames(HOME)[5], 1., .21, 8)
+    except ValueError:
+        return []
+    return builder.moves
+
+
 def align_nut_release(q, plan, aperture):
-    # After the turn, aperture distinguishes a pinch on opposing flats from a
+    # The closed aperture distinguishes a pinch on opposing flats from a
     # pinch on corners. The two alignments for the pocket differ by 30 degrees.
     palm, rotation = frames(q)[4:]
     opening_yaw = atan2(rotation[1, 1], rotation[0, 1])
-    desired = plan.seat_yaw + (pi / 6 if aperture >= .378 else 0.)
+    desired = plan.seat_yaw + (pi / 6 if aperture >= plan.corner_aperture else 0.)
     shift = (desired - opening_yaw + pi / 6) % (pi / 3) - pi / 6
     if aperture < .24 or abs(shift) < .025:
         return []
@@ -286,7 +344,7 @@ def align_nut_release(q, plan, aperture):
         builder.line(release, drop, 0., .085)
         builder.target(builder.q, .77, 16, .23)
         builder.line(high, drop, .77, .16)
-        builder.target(HOME, 1., 5, .23)
+        builder.target(plan.finish, 1. if plan.park else .77, 5 if plan.park else 0, .23)
     except ValueError:
         return []
     return builder.moves
@@ -311,7 +369,7 @@ def build_bore_path(q, fixture, source, priors, staged=False):
                 release = destination - FINGERTIP_OFFSET * drop[:, 2]
                 try:
                     return transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
-                                    .58, .22).moves
+                                    .58, .22, approach_open=.45 if staged else 1.).moves
                 except ValueError:
                     continue
     return []
@@ -417,32 +475,64 @@ class FastenerPolicy(Policy):
         return moves
 
     def survey_fixture(self, obs, fixture, sources, staged=None):
-        builder = PathBuilder(self.commanded)
-        try:
-            builder.pose(np.array([.80, -.24, .255]), frames(HOME)[5], 1., .21, 8)
-        except ValueError:
-            return []
-        self.fixture_scan = (obs["images"].copy(), fixture, sources, staged)
-        return builder.moves
+        moves = survey_moves(self.commanded, np.array([.80, -.24, .255]))
+        if moves:
+            self.fixture_scan = (obs["images"].copy(), fixture, sources, staged)
+        return moves
 
     def fixture_moves(self, fixture, sources):
         moves = []
-        if "nut" in sources:
-            nut = sources["nut"]
-            moves.extend(build_nut_path(self.commanded, fixture, nut, self.motion["nut_to_fixture"],
-                                        park="bolt" not in sources or nut.mode == "edge_nut"))
-        if "bolt" in sources:
-            q = moves[-1].q if moves else self.commanded
-            bolt = sources["bolt"]
-            path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion)
-            if not path:
-                path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion)
-            moves.extend(path)
+        nut = sources.get("nut")
+        bolt = sources.get("bolt")
+        if nut is not None:
+            if nut.mode == "edge_nut":
+                moves, center = tip_nut(self.commanded, fixture, nut)
+                if moves:
+                    self.nut_stage = NutStage(fixture, center, self.bolt_moves(HOME, fixture, bolt))
+                    return moves
+            moves = build_nut_path(self.commanded, fixture, nut, self.motion["nut_to_fixture"],
+                                   park=bolt is None or nut.mode == "edge_nut")
+        q = moves[-1].q if moves else self.commanded
+        moves.extend(self.bolt_moves(q, fixture, bolt))
         return moves
+
+    def bolt_moves(self, q, fixture, bolt):
+        if bolt is None:
+            return []
+        path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion)
+        if not path:
+            path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion)
+        return path
+
+    def resume_nut_stage(self, obs):
+        stage = self.nut_stage
+        self.nut_stage = None
+        _, sources = locate_fixture_sources(obs, parked_images=stage.parked_images, staged_nut=stage.center)
+        nut = sources.get("nut")
+        moves = []
+        if nut is not None and np.linalg.norm(nut.center[:2] - stage.center) < .055:
+            moves = build_nut_path(self.commanded, stage.fixture, nut, self.motion["nut_to_fixture"])
+        if moves:
+            return moves + stage.remaining
+        if stage.parked_images is None:
+            height = .255
+            home = frames(HOME)[4]
+            view_z = TABLE + .013 + home[2] - height
+            center = wrist_camera().on_plane(np.array([[319.5, 179.5]]), view_z)[0, :2]
+            camera_xy = np.clip(stage.center + home[:2] - center, [.72, -.44], [.80, -.14])
+            moves = survey_moves(self.commanded, np.r_[camera_xy, height])
+            if moves:
+                self.nut_stage = replace(stage, parked_images=obs["images"].copy())
+                return moves
+            return stage.remaining
+        builder = PathBuilder(self.commanded)
+        builder.target(HOME, 1., 5, .20)
+        return builder.moves + stage.remaining
 
     def needs_camera_refresh(self):
         return self.index >= len(self.moves) and (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
+            or self.nut_stage is not None
         )
 
     def start(self, obs):
@@ -458,6 +548,7 @@ class FastenerPolicy(Policy):
         self.initial_right = None
         self.staged_bolt = None
         self.fixture_scan = None
+        self.nut_stage = None
         if obs["step"] != 0:
             return
         self.moves = self.plan(obs)
@@ -484,6 +575,9 @@ class FastenerPolicy(Policy):
             delta = step_towards(self.commanded, self.recovery_target, .08)
             self.commanded += delta
             return action(delta, self.gripper)
+        if self.index >= len(self.moves) and self.nut_stage is not None:
+            self.moves = self.resume_nut_stage(obs)
+            self.index = 0
         if self.index >= len(self.moves) and self.fixture_scan is not None:
             images, fixture, sources, staged = self.fixture_scan
             self.fixture_scan = None
@@ -538,6 +632,7 @@ class FastenerPolicy(Policy):
             self.initial_right = None
             self.staged_bolt = None
             self.fixture_scan = None
+            self.nut_stage = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta

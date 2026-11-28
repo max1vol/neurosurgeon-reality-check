@@ -107,6 +107,8 @@ def part_transform(mode, params, fixture):
 
 def fit_part(kind, views, fixture, staged=None, survey_camera=None):
     modes = ("flat_bolt", "leaning_bolt") if kind == "bolt" else ("flat_nut", "edge_nut")
+    if staged is not None:
+        modes = modes[:1]
     vertices = BOLT if kind == "bolt" else NUT
     best = None
     for camera, shapes in views:
@@ -117,8 +119,10 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
                 x, y = center[:2]
                 if not (.40 < x < .96 and -.57 < y < .035):
                     continue
-                if staged is not None and (mode != "flat_bolt" or np.linalg.norm(center[:2] - staged[0]) > .125):
-                    continue
+                if staged is not None:
+                    radius = .125 if kind == "bolt" else .057
+                    if np.linalg.norm(center[:2] - staged[0]) > radius:
+                        continue
                 local = (center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
                 near_wall = .116 < local[0] < .184 and abs(local[1]) < .127
                 if mode == "leaning_bolt" and not near_wall:
@@ -183,7 +187,7 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
     return best
 
 
-def locate_fixture_sources(obs, staged=None, parked_images=None):
+def locate_fixture_sources(obs, staged=None, parked_images=None, *, staged_nut=None):
     wrist_goal, right_goal, left_goal = (decode(obs["goal"][name]) for name in ("wrist", "right", "left"))
     calibration = calibrate(wrist_goal, right_goal)
     if calibration is None:
@@ -199,6 +203,9 @@ def locate_fixture_sources(obs, staged=None, parked_images=None):
     else:
         survey = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
         views.append((survey, silhouettes(neutral_foreground(decode(obs["images"]["wrist"])))))
-    kinds = ("bolt", "nut") if staged is None else ("bolt",)
-    poses = {kind: fit_part(kind, views, fixture, staged, survey) for kind in kinds}
+    if staged_nut is not None:
+        poses = {"nut": fit_part("nut", views, fixture, (staged_nut, None), survey)}
+    else:
+        kinds = ("bolt", "nut") if staged is None else ("bolt",)
+        poses = {kind: fit_part(kind, views, fixture, staged, survey) for kind in kinds}
     return fixture, {kind: pose for kind, pose in poses.items() if pose is not None}
