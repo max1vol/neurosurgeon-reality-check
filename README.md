@@ -1,0 +1,42 @@
+# Neurosurgeon Reality Check policy
+
+This schema-v3 policy uses the public UR12e and Robotiq 2F-140 cell. It compares side-camera images with the supplied goal, reconstructs visible fastener candidates with the wrist camera, and plans bounded joint deltas. It moves the wrist camera to a survey pose when the parked view lacks enough information.
+
+The checkpoint contains motion priors fitted from the organizers’ real-arm demonstrations and a bolt-pose classifier trained on rendered public simulator scenes. The priors control lift clearance, transport speed, and grasp dwell. The policy is designed around the public tray and bolt-and-nut fixture instructions. Unknown instructions and unconfirmed targets result in holding position after a survey. It runs on CPU without a GPT, GR00T, or Modal credential.
+
+## Fit the checkpoint
+
+Download the two parquet files from the [Reality Check LeRobot v3.0 dataset](https://huggingface.co/datasets/w3joe/reality-check-dataset/tree/v3.0/data/chunk-000) into a local data folder and name them `samples-000.parquet` and `samples-001.parquet`. The fitting script requires NumPy and PyArrow.
+
+```sh
+python scripts/train_motion.py /path/to/data ./weights
+```
+
+The dataset is MIT-licensed. Train the pose classifier with the organizer’s engine on the Python import path and its headless rendering configured.
+
+```sh
+python scripts/train_bolt_pose.py ./weights
+```
+
+Keep the fitted `motion.json` and `bolt_pose.json` in the weights snapshot. The policy can also run from the motion snapshot alone using the geometric pose estimate.
+
+## Check and practice
+
+The official self-test also needs the bundled SDK’s FastAPI and Uvicorn dependencies. The policy uses NumPy, SciPy, and OpenCV, which the published policy image provides.
+
+```sh
+python scripts/selftest.py --weights ./weights
+RC_WEIGHTS_DIR="$PWD/weights" PYTHONPATH="$PWD/rc_sdk" python -m rc_sdk
+```
+
+With the organizer’s public engine running, use its native practice runner to exercise the HTTP policy. Run from the contestant bundle’s runner directory.
+
+```sh
+python -m rc_runner.practice --engine http://127.0.0.1:8090 \
+  --policy http://127.0.0.1:8080 --judged --seeds 0-3 \
+  --tasks bolt_to_tray,bolt_and_nut_to_fixture
+```
+
+Use the contestant bundle’s Docker practice launcher to verify the judged image and record its pinned provenance. Retain the one-hour team slot for a verified revision. See the [official contestant pack](https://w3joe.github.io/reality-check/reality-check-contestant-pack.zip) for the image and packaging rules.
+
+The fixture task is still experimental. The controller needs consistent bolt insertion, flat nut seating from edge starts, and validation across public starts before a scored submission.

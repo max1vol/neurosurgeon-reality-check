@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+*.egg-info/
+.venv/
+venv/
+.practice/
+
+# NEVER commit weights to this repo — they live on Hugging Face.
+weights/
+*.pt
+*.safetensors
+*.ckpt
