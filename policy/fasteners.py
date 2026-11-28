@@ -174,7 +174,8 @@ def build_skill(q, fixture, item, priors, approach_tilt=0.):
             angle = np.arccos(np.clip(axis @ tray_direction, -1., 1.))
             drop_rot = Rotation.from_rotvec(approach_tilt * angle * rotation_axis).as_matrix() @ grip_rot
             held_offset = drop_rot @ grip_rot.T @ (part.center - pick)
-            release = np.array([*zone[:2], TABLE + .059]) - held_offset
+            drop_height = .097 if approach_tilt > .80 else .072
+            release = np.array([*zone[:2], TABLE + drop_height]) - held_offset
             release[2] = max(release[2], TABLE + .030 - FINGERTIP_OFFSET * drop_rot[2, 2])
     elif kind == "nut":
         drop_rot = grip_rot
@@ -193,7 +194,8 @@ def build_skill(q, fixture, item, priors, approach_tilt=0.):
         grasp_to_palm = -FINGERTIP_OFFSET * drop_rot[:, 2]
         release = np.array([*zone[:2], BLOCK_TOP + .039]) + grasp_to_palm
 
-    carried = np.array([*zone[:2], max(.205, release[2] + .085)])
+    carry_height = .143 if kind == "washer" else .205
+    carried = np.array([*zone[:2], max(carry_height, release[2] + .085)])
     transit = above.copy()
     transit[2] = carried[2]
     builder.line(transit, grip_rot, 0., speed)
@@ -462,7 +464,9 @@ class FastenerPolicy(Policy):
                         continue
                     tilts = (.49, .68, .36, .87)
                 elif kind == "bolt" and abs(part.axis[2]) > .60:
-                    tilts = (.87, .70, 0.)
+                    # A slightly leaning estimate needs more rotation to land
+                    # along the tray. Leave more vertical room for that turn.
+                    tilts = (.87, .55, .70, 0.) if .92 < abs(part.axis[2]) < .978 else (.55, .70, 0.)
                 else:
                     tilts = (0.,)
                 for tilt in tilts:

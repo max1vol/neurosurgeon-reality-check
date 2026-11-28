@@ -4,6 +4,8 @@ This schema-v3 policy uses the public UR12e and Robotiq 2F-140 cell. It compares
 
 The fixture controller lays a nut flat with the closed gripper when it has room beside the fixture, then takes another camera reading before picking it up. Where its view or clearance is limited, it grasps and turns the nut directly. The measured gripper opening tells it whether to align the nut by its flats or corners immediately before release. It sets leaning bolts down on their side and takes another camera reading before insertion, using a narrower gripper opening for the pickup and a second survey when the parked views miss the staged bolt. It can relocate a far bolt when its direct insertion path exceeds the arm envelope.
 
+For the tray, the controller adjusts bolt release tilt and height using the observed pose. It carries washers closer to the tray to shorten the descent while keeping clearance above the fixture.
+
 The checkpoint contains motion priors fitted from the organizers’ real-arm demonstrations and a bolt-pose classifier trained on rendered public simulator scenes. The priors control lift clearance, transport speed, and grasp dwell. The policy is designed around the public tray and bolt-and-nut fixture instructions. Unknown instructions and unconfirmed targets result in holding position after a survey. It runs on CPU without a GPT, GR00T, or Modal credential.
 
 ## Fit the checkpoint
