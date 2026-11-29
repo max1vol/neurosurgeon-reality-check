@@ -593,7 +593,7 @@ def build_large_bore_path(q, fixture, source, priors, seat):
 
 def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050,
                     *, check_pickup=False, retry=False, over_washer=False,
-                    late_retry=False, verify_late_retry=False, soft_m16_descent=False):
+                    late_retry=False, verify_late_retry=False, soft_m16_descent=False, terminal_yaw=0.):
     if shaft_length > .09:
         return build_large_bore_path(q, fixture, source, priors, seat)
     approach_open = .41 if retry else .45 if staged else 1.
@@ -617,7 +617,7 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
         for opening in (base, base @ np.diag([-1., -1., 1.])):
             for tilt in (.49, .68, .36, .87, .96, 1.03):
                 grip = Rotation.from_rotvec(-tilt * pivot).as_matrix() @ opening
-                drop = turn @ grip
+                drop = z_rotation(terminal_yaw) @ turn @ grip if terminal_yaw else turn @ grip
                 pick = source.center - grasp_offset * axis - grasp_depth * grip[:, 2]
                 floor = TABLE + .001 - FINGERTIP_OFFSET * grip[2, 2] + .0135 * abs(grip[2, 0])
                 if clear_table and pick[2] < floor:
@@ -631,6 +631,12 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                                     soft_m16_descent=soft_m16_descent)
                 except ValueError:
                     continue
+                if terminal_yaw:
+                    before_descent = path.moves[:path.release_start]
+                    starts = [q, *(move.q for move in before_descent[:-1])]
+                    if any(pickup_crosses_fixture(start, move.q, move.gripper, fixture, check_home=True)
+                           for start, move in zip(starts, before_descent)):
+                        continue
                 if check_pickup or late_retry or verify_late_retry:
                     index = path.lift_start
                     pickup = BoltPickup(fixture, source, path.lift_end - index, staged)
@@ -1323,7 +1329,8 @@ class FastenerPolicy(Policy):
             source = refreshed
         return self.matching_moves(self.commanded, fixture, [(seat, source)])
 
-    def matching_moves(self, start, fixture, items, *, solo_washer=False, bolt_survey_yaw=0.):
+    def matching_moves(self, start, fixture, items, *, solo_washer=False, bolt_survey_yaw=0.,
+                       try_rotated_m16=False):
         moves = []
         for index, (seat, source) in enumerate(items):
             q = moves[-1].q if moves else start
@@ -1357,6 +1364,11 @@ class FastenerPolicy(Policy):
                                and previous_seat.size == seat.size and previous_seat.center == seat.center)
                 path = build_bore_path(q, fixture, source, self.motion, seat=seat.center,
                                        shaft_length=seat.length, over_washer=over_washer)
+                if (not path and try_rotated_m16 and seat is M16_BORE_MODEL and not over_washer
+                        and source.mode == "flat_bolt" and fixture_clearance(fixture, source.center[:2]) >= .105):
+                    # Keep the bolt vertical while changing the jaw direction above the seat.
+                    path = build_bore_path(q, fixture, source, self.motion, seat=seat.center,
+                                           shaft_length=seat.length, verify_late_retry=True, terminal_yaw=pi / 3)
                 if not path:
                     path, expected = lay_bolt_flat(q, source, self.motion, seat.geometry.heights["flat_bolt"])
                     if path:

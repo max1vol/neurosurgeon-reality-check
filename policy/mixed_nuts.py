@@ -227,6 +227,7 @@ def finish(policy, obs, state):
     else:
         source, strong, viewpoint = wrist_source(obs, state, views)
         agreed = agreeing_views(strong, state.previous, viewpoint, state.viewpoint)
+    two_cameras = source is not None
     if source is None and agreed:
         source = strong
     if (source is None and state.phase == "tray_scan" and state.seat.kind == "bolt" and not state.swapped):
@@ -249,4 +250,6 @@ def finish(policy, obs, state):
         return [], None
     if state.phase == "tray_scan":
         return restore, replace(state, tray=source.center, phase="tray_pick", previous=source)
-    return restore + policy.matching_moves(arm.HOME, state.fixture, [(state.seat, source)]), None
+    late_bore = is_bore and two_cameras and obs["step"] >= 630 and source.error < 3.
+    return restore + policy.matching_moves(arm.HOME, state.fixture, [(state.seat, source)],
+                                          try_rotated_m16=late_bore), None
