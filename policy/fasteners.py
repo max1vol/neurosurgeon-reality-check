@@ -13,6 +13,7 @@ from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotatio
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import SeatModel, locate_matching_seats, locate_staged_part, locate_surveyed_bolt
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
+from .tray_vision import locate_perched_bolt
 from .vision import fixture_transform, locate, wrist_camera
 
 TRAY = (-.0735, 0.)
@@ -597,6 +598,26 @@ class FastenerPolicy(Policy):
                     break
         return moves
 
+    def retry_perched_bolt(self, obs):
+        backgrounds = self.tray_backgrounds
+        self.tray_backgrounds = None
+        if obs["step"] > 850:
+            return []
+        fixture, part = locate_perched_bolt(obs, backgrounds, TRAY)
+        if part is None:
+            return []
+        opening = np.array([-part.axis[1], part.axis[0], 0.])
+        grip = yaw_for_opening(opening, frames(self.commanded)[5])
+        tray_across = np.array([-np.cos(fixture[2]), -np.sin(fixture[2]), 0.])
+        drop = yaw_for_opening(tray_across, grip)
+        pick = np.array([*part.center[:2], max(TABLE + FINGERTIP_OFFSET + .026, part.center[2] + .113)])
+        release = fixture_transform(np.array([*TRAY, 0.]), fixture)
+        release[2] = TABLE + FINGERTIP_OFFSET + .068
+        try:
+            return transfer(self.commanded, pick, grip, release, drop, 14, 1., .20, approach_open=.66).moves
+        except ValueError:
+            return []
+
     def retry_washer(self, obs):
         self.washer_retry_pending = False
         if obs["step"] > 850:
@@ -800,6 +821,7 @@ class FastenerPolicy(Policy):
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.large_bore_scan is not None
+            or self.tray_backgrounds is not None
         )
 
     def start(self, obs):
@@ -821,10 +843,13 @@ class FastenerPolicy(Policy):
         self.matching_survey = None
         self.large_bore_scan = None
         self.washer_retry_pending = False
+        self.tray_backgrounds = None
         if obs["step"] != 0:
             return
         self.moves = self.plan(obs)
         if self.moves:
+            if obs.get("task_id") == "bolt_to_tray" and "bolt" in obs["instruction"].lower():
+                self.tray_backgrounds = obs["images"].copy()
             return
         builder = PathBuilder(HOME)
         try:
@@ -890,6 +915,9 @@ class FastenerPolicy(Policy):
                                              staged=True, check_pickup=True)
             elif fixture is not None:
                 self.moves = self.survey_fixture(obs, fixture, {}, staged)
+        if self.index >= len(self.moves) and self.tray_backgrounds is not None:
+            self.moves = self.retry_perched_bolt(obs)
+            self.index = 0
         if self.index >= len(self.moves) and self.washer_retry_pending:
             self.moves = self.retry_washer(obs)
             self.index = 0
@@ -937,6 +965,7 @@ class FastenerPolicy(Policy):
             self.matching_survey = None
             self.large_bore_scan = None
             self.washer_retry_pending = False
+            self.tray_backgrounds = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
