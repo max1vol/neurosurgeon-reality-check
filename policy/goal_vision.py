@@ -38,12 +38,13 @@ def pocket(size, xy, flats, thickness, floor):
 
 
 M16_BORE_MODEL = bore(16, (.0072, .0035), .050, .010, .024, .010)
+M30_POCKET_MODEL = pocket(30, (.07735, .07750), .046, .0256, .102)
 SEATS = (
     M16_BORE_MODEL,
     bore(24, (.0072, .086), .070, .015, .036, .015),
     bore(30, (.0072, -.0825), .100, .0187, .046, .0196),
     pocket(24, (.07735, -.0825), .036, .0215, .105),
-    pocket(30, (.07735, .07750), .046, .0256, .102),
+    M30_POCKET_MODEL,
     pocket(36, (.07735, -.005), .055, .031, .100),
 )
 WASHER_GEOMETRY = PartGeometry(prism(ring(.030, 20), -.0025, .0025), {"flat_washer": .0025})

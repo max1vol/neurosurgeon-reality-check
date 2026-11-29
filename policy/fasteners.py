@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import (M16_BORE_MODEL, SeatModel, locate_matching_seats, locate_staged_part,
+from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, locate_matching_seats, locate_staged_part,
                           locate_surveyed_bolt, locate_surveyed_nut)
 from .held_nut import HeldNutModel
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
@@ -62,7 +62,7 @@ class FixtureScan:
     fixture: np.ndarray
     sources: dict[str, SourcePose]
     staged: tuple[np.ndarray, float] | None
-    focused_bolt: SourcePose | None
+    focus: tuple[str, SourcePose] | None
 
 
 @dataclass(frozen=True)
@@ -419,6 +419,10 @@ def distant_bolt_needs_survey(bolt):
     return bolt is not None and bolt.center[1] < -.43 and bolt.error > 1.65
 
 
+def edge_nut_needs_survey(nut):
+    return nut is not None and nut.mode == "edge_nut" and nut.error > 2.9
+
+
 def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0], held_offset=None):
     # The closed aperture distinguishes a pinch on opposing flats from a
     # pinch on corners. The two alignments for the pocket differ by 30 degrees.
@@ -610,7 +614,8 @@ class FastenerPolicy(Policy):
         if initial_right is None and all(word in instruction for word in ("bolt", "nut", "pocket")):
             fixture, sources = locate_fixture_sources(obs)
             bolt = sources.get("bolt")
-            if fixture is not None and (len(sources) < 2 or distant_bolt_needs_survey(bolt)):
+            uncertain_nut = edge_nut_needs_survey(sources.get("nut"))
+            if fixture is not None and (len(sources) < 2 or distant_bolt_needs_survey(bolt) or uncertain_nut):
                 survey = self.survey_fixture(obs, fixture, sources)
                 if survey:
                     return survey
@@ -837,12 +842,46 @@ class FastenerPolicy(Policy):
         if staged is None and distant_bolt_needs_survey(bolt):
             moves = centered_survey(self.commanded, bolt.center, .25, ([.49, -.52], [.83, -.04]))
             if moves:
-                focus = bolt
+                focus = ("bolt", bolt)
+        nut = sources.get("nut")
+        if not moves and staged is None and edge_nut_needs_survey(nut):
+            moves = centered_survey(self.commanded, nut.center, .27, ([.52, -.43], [.85, -.04]))
+            if moves:
+                focus = ("nut", nut)
         if not moves:
             moves = survey_moves(self.commanded, np.array([.80, -.24, .255]))
         if moves:
             self.fixture_scan = FixtureScan(obs["images"].copy(), fixture, sources, staged, focus)
         return moves
+
+    def resume_fixture_scan(self, obs):
+        scan = self.fixture_scan
+        self.fixture_scan = None
+        fixture, sources = scan.fixture, scan.sources
+        kind, prior = scan.focus if scan.focus is not None else (None, None)
+        _, other = locate_fixture_sources(obs, scan.staged, parked_images=scan.images)
+        for part, estimate in other.items():
+            # A close nut view can crop a leaning bolt and make it look flat.
+            if kind == "nut" and part == "bolt" and part in sources:
+                continue
+            if part not in sources or estimate.error < sources[part].error:
+                sources[part] = estimate
+        if kind == "bolt":
+            refined = locate_surveyed_bolt(obs, fixture, M16_BORE_MODEL, prior.center)
+            if (refined is not None and refined.error <= 2.65
+                    and np.linalg.norm(refined.center[:2] - prior.center[:2]) < .042):
+                sources["bolt"] = refined
+        elif kind == "nut":
+            refined = locate_surveyed_nut(obs, fixture, M30_POCKET_MODEL, prior.center)
+            if (refined is not None and refined.error + .15 < prior.error
+                    and np.linalg.norm(refined.center[:2] - prior.center[:2]) < .105):
+                sources["nut"] = refined
+        if scan.staged is None:
+            return self.fixture_moves(fixture, sources)
+        if "bolt" in sources:
+            return build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
+                                   staged=True, check_pickup=True)
+        return []
 
     def fixture_moves(self, fixture, sources):
         moves = []
@@ -1012,26 +1051,7 @@ class FastenerPolicy(Policy):
             self.moves = self.resume_matching_survey(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.fixture_scan is not None:
-            scan = self.fixture_scan
-            self.fixture_scan = None
-            fixture, sources, staged = scan.fixture, scan.sources, scan.staged
-            _, other = locate_fixture_sources(obs, staged, parked_images=scan.images)
-            for kind, estimate in other.items():
-                if kind not in sources or estimate.error < sources[kind].error:
-                    sources[kind] = estimate
-            if scan.focused_bolt is not None:
-                expected = scan.focused_bolt.center
-                refined = locate_surveyed_bolt(obs, fixture, M16_BORE_MODEL, expected)
-                if (refined is not None and refined.error <= 2.65
-                        and np.linalg.norm(refined.center[:2] - expected[:2]) < .042):
-                    sources["bolt"] = refined
-            if staged is None:
-                self.moves = self.fixture_moves(fixture, sources)
-            elif "bolt" in sources:
-                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
-                                             staged=True, check_pickup=True)
-            else:
-                self.moves = []
+            self.moves = self.resume_fixture_scan(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.initial_right is not None:
             self.moves = self.plan(obs, self.initial_right)
