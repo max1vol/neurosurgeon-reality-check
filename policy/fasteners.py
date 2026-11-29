@@ -21,7 +21,7 @@ from . import mixed_bolts, mixed_nuts
 from .mixed_goals import (confirm_mixed_bore, fit_mixed_bolt_survey, fit_reversed_mixed_bolt,
                           identify_mixed_washer_bore)
 from .nut_yaw import held_nut_yaw
-from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
+from .release_model import RELEASE_ADJUSTMENTS, M16DescentModel, ReleaseModel, release_features
 from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm_staged_flat_nut, confirm_tray_nut,
                        identify_tray_nut, requested_tray_nut)
 from .tray_pair import begin as begin_tray_pair, finish as finish_tray_pair, requested_pair
@@ -355,7 +355,7 @@ def clear_pickup_waypoint(start, hover, opening, fixture, pick):
 
 
 def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1.,
-             preopen=None, *, pickup_fixture=None):
+             preopen=None, *, pickup_fixture=None, soft_m16_descent=False):
     builder = PathBuilder(q)
     above = pick + [.0, .0, .077]
     transit_height = max(.132, release[2] + .055, above[2])
@@ -374,7 +374,11 @@ def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=T
     builder.lift_end = len(builder.moves)
     builder.line(goal_clear, drop_rot, 0., speed)
     builder.release_start = len(builder.moves)
-    builder.line(release, drop_rot, 0., .085)
+    if soft_m16_descent:
+        builder.line(release + [0., 0., .016], drop_rot, 0., .085)
+        builder.line(release, drop_rot, 0., .040)
+    else:
+        builder.line(release, drop_rot, 0., .085)
     if preopen is not None:
         builder.target(builder.q, preopen, 7, speed)
     builder.target(builder.q, opening, 16, speed)
@@ -589,7 +593,7 @@ def build_large_bore_path(q, fixture, source, priors, seat):
 
 def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050,
                     *, check_pickup=False, retry=False, over_washer=False,
-                    late_retry=False, verify_late_retry=False):
+                    late_retry=False, verify_late_retry=False, soft_m16_descent=False):
     if shaft_length > .09:
         return build_large_bore_path(q, fixture, source, priors, seat)
     approach_open = .41 if retry else .45 if staged else 1.
@@ -623,7 +627,8 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                 try:
                     path = transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
                                     .58, .22, approach_open=approach_open,
-                                    pickup_fixture=fixture if check_pickup and not staged else None)
+                                    pickup_fixture=fixture if check_pickup and not staged else None,
+                                    soft_m16_descent=soft_m16_descent)
                 except ValueError:
                     continue
                 if check_pickup or late_retry or verify_late_retry:
@@ -710,6 +715,8 @@ class FastenerPolicy(Policy):
         self.release_model = ReleaseModel.load(release_file) if release_file.is_file() else None
         held_file = path.with_name("held_nut.json")
         self.held_nut_model = HeldNutModel.load(held_file) if held_file.is_file() else None
+        descent_file = path.with_name("m16_descent.json")
+        self.m16_descent = M16DescentModel.load(descent_file) if descent_file.is_file() else None
         self.episode_id = None
 
     def nut_release_action(self, q, release, aperture):
@@ -1464,6 +1471,10 @@ class FastenerPolicy(Policy):
         if bolt is None:
             return []
         path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion, check_pickup=True)
+        if path and self.m16_descent is not None and observed.get("task_id") == "bolt_and_nut_to_fixture":
+            opening = next((move for move in path if move.gripper == .58), None)
+            if opening is not None and self.m16_descent.prefer_slow_descent(opening.q, fixture, bolt):
+                path = build_bore_path(q, fixture, bolt, self.motion, check_pickup=True, soft_m16_descent=True) or path
         if not path:
             retry_empty_stage = (observed["task_id"] == "bolt_and_nut_to_fixture"
                                  and bolt.mode == "flat_bolt" and bolt.center[1] < -.43)
