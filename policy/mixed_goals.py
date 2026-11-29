@@ -1,0 +1,130 @@
+"""Identify a flat tray washer followed by an M16 bolt in the fixture."""
+from dataclasses import dataclass
+import re
+
+import cv2
+import numpy as np
+from scipy import ndimage
+
+from .arm import TABLE
+from .fixture_vision import DIRECTIONS, SourcePose, fit_part, ring
+from .goal_vision import M16_BORE_MODEL, WASHER_GEOMETRY, locate_matching_seats, observed_scene, source_masks
+from .tray_vision import locate_table_washer
+from .vision import Part, cyan, fixture_transform, mask_at
+
+TRAY_VOLUME = np.stack(np.meshgrid(np.arange(-.121, -.025, .004), np.arange(-.111, .112, .004),
+                                   np.arange(TABLE + .006, TABLE + .055, .004), indexing="ij"), axis=-1)
+ADJACENT = np.ones((3, 3, 3), dtype=bool)
+
+
+@dataclass(frozen=True)
+class MixedWasherBore:
+    fixture: np.ndarray
+    washer: Part
+    bolt: SourcePose
+    bore_clause: str
+
+
+def washer_bore_clause(instruction):
+    clauses = [clause.strip() for clause in re.split(r"[,;.]|\b(?:and|then)\b", instruction.lower())
+               if clause.strip()]
+    if len(clauses) != 2:
+        return None
+    tray, bore = clauses
+    washer = re.search(r"\bwasher\b[^.,]*\b(?:in(?:to|side)?|on(?:to)?)\s+(?:the\s+|a\s+)?tray\b", tray)
+    if not washer or not re.search(r"\b(?:hole|bore)\b", bore):
+        return None
+    if re.findall(r"\b(?:washer|bolt|nut)s?\b", tray) != ["washer"]:
+        return None
+    if re.findall(r"\b(?:washer|bolt|nut)s?\b", bore) != ["bolt"]:
+        return None
+    if re.search(r"\b(?:stand|standing|upright|stack|head|leave|empty|not|keep|through)\b", tray + " " + bore):
+        return None
+    return bore
+
+
+def tray_has_washer(fixture, views):
+    grid = fixture_transform(TRAY_VOLUME, fixture)
+    center = fixture_transform(np.array([-.0735, 0., TABLE + .0065]), fixture)
+    disc = WASHER_GEOMETRY.vertices + center
+    bore = center + np.column_stack((ring(.013, 20), np.zeros(20)))
+    visible_rims, open_bore = 0, False
+    votes = np.zeros(grid.shape[:-1], dtype=np.uint8)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    for camera, current, goal in views:
+        difference = np.mean(np.abs(current.astype(np.int16) - goal), axis=2)
+        metal = (~cyan(goal)) & (np.mean(goal, axis=2) > 47) & (np.ptp(goal, axis=2) < 26)
+        target = cv2.morphologyEx((metal & (difference > 19) & cyan(current)).astype(np.uint8),
+                                  cv2.MORPH_OPEN, kernel)
+        votes += mask_at(target, camera.project(grid))
+        body, hole = (np.zeros(target.shape, dtype=np.uint8) for _ in range(2))
+        for points, mask in ((disc, body), (bore, hole)):
+            pixels = np.rint(camera.project(points)).astype(np.int32)
+            cv2.fillConvexPoly(mask, cv2.convexHull(pixels), 1)
+        rim = body.astype(bool) & ~hole.astype(bool)
+        if np.any(rim) and np.mean(target[rim]) >= .50:
+            visible_rims += 1
+            if np.any(hole) and np.mean(cyan(goal)[hole.astype(bool)]) >= .80:
+                open_bore = True
+    if visible_rims < 2 or not open_bore:
+        return False
+    labels, count = ndimage.label(votes >= 2, structure=ADJACENT)
+    return count > 0 and np.max(np.bincount(labels.ravel())[1:]) >= 128
+
+
+def corroborated_m16(source, views):
+    vertices = M16_BORE_MODEL.geometry.vertices @ source.rotation.T + source.center
+    matches = 0
+    for camera, shapes in source_masks(views):
+        pixels = camera.project(vertices)
+        support = (pixels @ DIRECTIONS.T).max(axis=0)
+        center = (pixels.min(axis=0) + pixels.max(axis=0)) * .5
+        if any(np.linalg.norm(shape.center - center) < 13.
+               and np.mean(np.abs(shape.support - support)) < 4.2 for shape in shapes):
+            matches += 1
+    return matches >= 2
+
+
+def identify_mixed_washer_bore(obs):
+    clause = washer_bore_clause(obs["instruction"])
+    if clause is None:
+        return False, None
+    fixture, views = observed_scene(obs)
+    if fixture is None or not tray_has_washer(fixture, views):
+        return False, None
+    _, seats = locate_matching_seats(dict(obs, instruction=clause))
+    if len(seats) != 1 or seats[0][0].kind != "bolt" or seats[0][0].size != 16:
+        return False, None
+    bolt = seats[0][1]
+    center = locate_table_washer(obs)
+    if center is None:
+        return True, None
+    if (np.linalg.norm(center - bolt.center[:2]) < .075 or not corroborated_m16(bolt, views)):
+        # A cropped washer can resemble a small bolt. Claim the washer before fitting again.
+        bolt = fit_part("bolt", source_masks(views), fixture, geometry=M16_BORE_MODEL.geometry,
+                        exclude=(np.r_[center, TABLE + .0025],))
+    if (bolt is None or bolt.error >= 4.5 or np.linalg.norm(center - bolt.center[:2]) < .075
+            or not corroborated_m16(bolt, views)):
+        return True, None
+    washer = Part(np.r_[center, TABLE + .003], np.array([0., 1., 0.]), .060, .060,
+                  TABLE, TABLE + .006, 0.)
+    return True, MixedWasherBore(fixture, washer, bolt, clause)
+
+
+def confirm_mixed_bore(obs, plan):
+    _, seats = locate_matching_seats(dict(obs, instruction=plan.bore_clause))
+    fixture, views = observed_scene(obs)
+    if fixture is None:
+        return None
+
+    def consistent(source):
+        return (source is not None and np.linalg.norm(source.center - plan.bolt.center) < .042
+                and corroborated_m16(source, views))
+
+    if len(seats) == 1:
+        seat, source = seats[0]
+        if seat.kind == "bolt" and seat.size == 16 and consistent(source):
+            return source
+    source = fit_part("bolt", source_masks(views), fixture, geometry=M16_BORE_MODEL.geometry,
+                      exclude=(plan.washer.center,))
+    return source if consistent(source) else None

@@ -14,6 +14,7 @@ from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, locate_matching_seats,
                           locate_staged_part, locate_surveyed_bolt, locate_surveyed_nut, opposite_bolt_fit)
 from .held_nut import HeldNutModel
+from .mixed_goals import confirm_mixed_bore, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
 from .vision import Part, fixture_transform, locate, wrist_camera
@@ -662,7 +663,12 @@ class FastenerPolicy(Policy):
         task_id = obs.get("task_id")
         if (task_id and task_id not in ("bolt_to_tray", "bolt_and_nut_to_fixture")
                 and any(term in instruction for term in ("hole", "bore", "pocket", "hex"))):
-            return self.matching_seat_moves(obs) if initial_right is None else []
+            if initial_right is not None:
+                return []
+            recognized, mixed = identify_mixed_washer_bore(obs)
+            if recognized:
+                return self.start_mixed_washer_bore(mixed)
+            return self.matching_seat_moves(obs)
         if initial_right is None and all(word in instruction for word in ("bolt", "nut", "pocket")):
             fixture, sources = locate_fixture_sources(obs)
             bolt = sources.get("bolt")
@@ -700,6 +706,28 @@ class FastenerPolicy(Policy):
                         self.washer_retry_pending = True
                     break
         return moves
+
+    def start_mixed_washer_bore(self, mixed):
+        if mixed is None:
+            return []
+        fixture = mixed.fixture
+        if min(fixture_clearance(fixture, part.center[:2]) for part in (mixed.washer, mixed.bolt)) < .065:
+            return []
+        try:
+            item = ("washer", "bolt_to_tray", mixed.washer, TRAY)
+            moves = build_skill(self.commanded, fixture, item, self.motion)
+        except ValueError:
+            return []
+        self.mixed_bore = mixed
+        return moves
+
+    def resume_mixed_washer_bore(self, obs):
+        mixed = self.mixed_bore
+        self.mixed_bore = None
+        source = confirm_mixed_bore(obs, mixed)
+        if source is None:
+            return []
+        return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
 
     def retry_perched_bolt(self, obs):
         backgrounds = self.tray_backgrounds
@@ -1171,7 +1199,7 @@ class FastenerPolicy(Policy):
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None
-            or self.tray_backgrounds is not None or self.washer_scan is not None
+            or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
         )
 
     def start(self, obs):
@@ -1196,6 +1224,7 @@ class FastenerPolicy(Policy):
         self.matching_polarity_scan = None
         self.washer_retry_pending = False
         self.washer_scan = None
+        self.mixed_bore = None
         self.tray_backgrounds = None
         if obs["step"] != 0:
             return
@@ -1278,6 +1307,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.bolt_retry is not None:
             self.moves = self.retry_bolt_pickup(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.mixed_bore is not None:
+            self.moves = self.resume_mixed_washer_bore(obs)
+            self.index = 0
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
@@ -1333,6 +1365,7 @@ class FastenerPolicy(Policy):
             self.matching_polarity_scan = None
             self.washer_retry_pending = False
             self.washer_scan = None
+            self.mixed_bore = None
             self.tray_backgrounds = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
