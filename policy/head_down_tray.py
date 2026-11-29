@@ -10,7 +10,8 @@ from scipy.spatial.transform import Rotation
 
 from . import fasteners as arm
 from .fixture_vision import SourcePose, fit_part, silhouettes
-from .goal_vision import SEATS, SeatModel, observed_scene, source_masks
+from .goal_vision import (SEATS, SeatModel, clear_nut_setdowns, locate_staged_part,
+                          observed_scene, source_masks)
 from .vision import cyan, decode, fixture_transform, neutral_foreground, wrist_camera
 
 
@@ -33,6 +34,9 @@ class StandingTrayScan:
     prior: SourcePose | None
     alternate: np.ndarray
     oblique: bool = False
+    setdown: tuple[np.ndarray, float] | None = None
+    surveyed_setdown: bool = False
+    landing: tuple[SourcePose, np.ndarray] | None = None
 
 
 def specified_size(instruction):
@@ -119,6 +123,27 @@ def begin(q, obs, size):
 
 
 def finish(q, obs, scan, motion):
+    if scan.landing is not None:
+        source, expected = scan.landing
+        if not _landing_visible_and_clear(obs, scan.model, source, expected):
+            return [], None
+        height = scan.model.geometry.heights['flat_bolt']
+        moves, setdown = arm.lay_bolt_flat(q, source, motion, resting_height=height)
+        if moves and np.allclose(setdown[0], expected) and _commands_reach_waypoints(q, moves):
+            return moves, replace(scan, setdown=setdown, landing=None, prior=None)
+        return [], None
+
+    if scan.setdown is not None and not scan.surveyed_setdown:
+        # The flat transfer returns home, where the parked cameras can see the setdown.
+        parked = locate_staged_part(obs, scan.model, scan.setdown)
+        if (parked is None or parked.error > 3.5
+                or np.linalg.norm(parked.center[:2] - scan.setdown[0]) > .027):
+            return [], None
+        moves = _scan_path(q, scan.model, parked.center[:2])
+        if moves:
+            return moves, replace(scan, expected=parked.center[:2], prior=parked, surveyed_setdown=True)
+        return [], None
+
     frame = decode(obs['images']['wrist'])
     camera = wrist_camera(np.asarray(obs['proprio']['joint_pos']))
     foreground = neutral_foreground(frame)
@@ -139,16 +164,62 @@ def finish(q, obs, scan, motion):
         conflicting_polarity = close_to_prior and prior.error < 2.4 and agreement < -.86
         if close_to_prior and source.error > 3.4 and prior.error < 3.2 and agreement > .94:
             source = prior
-        if source.error <= 4.75 and not conflicting_polarity:
+        staged_heading_matches = (scan.setdown is None
+                                  or source.rotation[:, 0] @ arm.z_rotation(np.deg2rad(scan.setdown[1]))[:, 0] > .93)
+        if source.error <= 4.75 and not conflicting_polarity and staged_heading_matches:
             moves = _rotate_and_place(q, scan.fixture, source, scan.model, motion)
             if moves:
                 return moves, None
+            if (scan.oblique and scan.setdown is None and agreement > .95
+                    and source.error < 3.2 and prior.error < 3.2):
+                return _stage_for_regrasp(q, obs, scan, source, motion)
 
     if not scan.oblique:
         moves = _scan_path(q, scan.model, scan.alternate, .47)
         if moves:
             return moves, replace(scan, expected=scan.alternate, oblique=True)
     return [], None
+
+
+def _stage_for_regrasp(q, obs, scan, source, motion):
+    height = scan.model.geometry.heights['flat_bolt']
+    moves, setdown = arm.lay_bolt_flat(q, source, motion, resting_height=height)
+    if not moves:
+        return [], None
+    center, _ = setdown
+    axis = .028 * source.rotation[:2, 0]
+    footprint = (center - axis, center + axis)
+    if np.min(arm.fixture_clearance(scan.fixture, np.array(footprint))) < .070:
+        return [], None
+    if len(clear_nut_setdowns(obs, footprint)) == len(footprint):
+        if _commands_reach_waypoints(q, moves):
+            return moves, replace(scan, setdown=setdown, prior=None)
+        return [], None
+    # Inspect the footprint directly when side views cannot show a clear landing.
+    survey = _scan_path(q, scan.model, center, .62)
+    if survey and _commands_reach_waypoints(q, survey):
+        return survey, replace(scan, landing=(source, center))
+    return [], None
+
+
+def _landing_visible_and_clear(obs, model, source, center):
+    camera = wrist_camera(np.asarray(obs['proprio']['joint_pos']))
+    frame = decode(obs['images']['wrist'])
+    axis = source.rotation[:2, 0]
+    axis = axis / np.linalg.norm(axis)
+    normal = np.array([-axis[1], axis[0]])
+    half_length = .5 * np.ptp(model.geometry.vertices[:, 0]) + .022
+    points = np.array([np.r_[center + u * axis + v * normal, arm.TABLE + z]
+                       for u in (-half_length, half_length)
+                       for v in (-.032, .032) for z in (0., .035)])
+    projected = np.rint(camera.project(points)).astype(np.int32)
+    if np.any(projected < [4, 4]) or np.any(projected >= [636, 356]):
+        return False
+    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(mask, cv2.convexHull(projected), 1)
+    inside = mask.astype(bool)
+    blocked = cyan(frame) | neutral_foreground(frame)
+    return np.count_nonzero(inside) >= 500 and np.mean(blocked[inside]) < .035
 
 
 def _gripper_clearance(fixture, palm, wrist):
