@@ -14,6 +14,7 @@ from .vision import (IMAGE_RECT, Camera, cyan, decode, fixture_transform, neutra
                      projected_support, wrist_camera)
 
 NUT_MODELS = tuple(model for model in SEATS if model.kind == "nut")
+M36_MODEL = next(model for model in NUT_MODELS if model.size == 36)
 MASK_KERNEL = np.ones((3, 3), dtype=np.uint8)
 FRAME_DIRECTIONS = [0, 4, 8, 12]
 FRAME_SUPPORT = (IMAGE_RECT @ DIRECTIONS[FRAME_DIRECTIONS].T).max(axis=0)
@@ -140,8 +141,13 @@ def identify_tray_nut(obs, requested_size, tray):
     source = fit_part("nut", masks, fixture, geometry=model.geometry)
     errors = nut_silhouette_errors(source, model, masks) if source is not None else []
     if source is not None and source.error <= 4.2 and len(errors) >= 2 and errors[1] < 4.0:
-        if size == 24 and source.mode == "flat_nut" and plausible_m30_nut(source, fixture, masks, views):
-            return fixture, model, replace(source, mode="survey_size"), True
+        if source.mode == "flat_nut":
+            if size == 24 and plausible_m30_nut(source, fixture, masks, views):
+                return fixture, model, replace(source, mode="survey_size"), True
+            if size == 30:
+                ambiguous = clipped_m36_rival(source, masks[1:])
+                if ambiguous is not None:
+                    return fixture, model, ambiguous, True
         return fixture, model, source, False
     rough = coarse_nut_source(model, masks, fixture)
     if rough is not None:
@@ -289,6 +295,19 @@ def bottom_border_silhouette(view):
         shapes.append(Silhouette((lo + hi) / 2, (points @ DIRECTIONS.T).max(axis=0),
                                  np.linalg.norm(hi - lo) / 2))
     return camera, shapes
+
+
+def clipped_m36_rival(source, masks):
+    if not right_nut_survey_bounds(source.center):
+        return None
+    views = clipped_nut_views(masks)
+    if not views:
+        return None
+    # Compare at the frame boundary, where the untrimmed M36 fit loses visible support.
+    rival = fit_clipped_nut(M36_MODEL, views, source.center[:2])
+    if rival.error >= 2.70 or np.linalg.norm(rival.center[:2] - source.center[:2]) >= .020:
+        return None
+    return ClippedNutSource(source.center, source.rotation, "survey_clipped", source.error, views)
 
 
 def clipped_nut_source(model, masks, right_view):
