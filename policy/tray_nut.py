@@ -1,0 +1,187 @@
+"""Recognize and confirm a loose nut requested in the tray."""
+from dataclasses import dataclass, replace
+import re
+
+import cv2
+import numpy as np
+
+from .arm import TABLE, z_rotation
+from .fixture_vision import DIRECTIONS, fit_part, silhouettes
+from .goal_vision import (SEATS, WASHER_GEOMETRY, SeatModel, coarse_nut_source, locate_surveyed_nut,
+                          observed_scene, source_masks)
+from .vision import cyan, decode, fixture_transform, neutral_foreground, wrist_camera
+
+NUT_MODELS = tuple(model for model in SEATS if model.kind == "nut")
+MASK_KERNEL = np.ones((3, 3), dtype=np.uint8)
+
+
+@dataclass(frozen=True)
+class TrayNutSearch:
+    fixture: np.ndarray
+    model: SeatModel
+    center: np.ndarray
+    flattened: bool = False
+    require_fixed: bool = False
+    close_view: bool = False
+
+
+def requested_tray_nut(instruction):
+    text = instruction.lower()
+    if re.findall(r"\b(?:bolt|washer|nut)s?\b", text) != ["nut"]:
+        return None
+    if not re.search(r"\bnut\b[^.,;]*\b(?:in(?:to|side)?|on(?:to)?)\s+(?:the\s+|a\s+)?tray\b", text):
+        return None
+    if re.search(r"\b(?:hole|bore|pocket|stand|standing|upright|stack|empty|not|leave)\b", text):
+        return None
+    named = re.search(r"\bm(24|30|36)\b", text)
+    return int(named[1]) if named else 0
+
+
+def projected_mask(camera, points, shape):
+    mask = np.zeros(shape, dtype=np.uint8)
+    pixels = np.rint(camera.project(points)).astype(np.int32)
+    cv2.fillConvexPoly(mask, cv2.convexHull(pixels), 1)
+    return mask.astype(bool)
+
+
+def tray_goal_masks(fixture, views, tray):
+    center = fixture_transform(np.r_[tray, TABLE], fixture)
+    volume = center + np.array([(x, y, z) for x in (-.045, .045) for y in (-.045, .045)
+                                for z in (.002, .050)])
+    masks = []
+    for camera, current, goal in views:
+        visible = projected_mask(camera, volume, goal.shape[:2]) & cyan(current)
+        delta = np.mean(np.abs(current.astype(np.int16) - goal), axis=2)
+        material = ~cyan(goal) & (np.mean(goal, axis=2) > 45) & (np.ptp(goal, axis=2) < 28)
+        observed = cv2.morphologyEx((visible & material & (delta > 17)).astype(np.uint8),
+                                    cv2.MORPH_CLOSE, MASK_KERNEL)
+        contours, _ = cv2.findContours(observed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        observed.fill(0)
+        if contours:
+            cv2.drawContours(observed, contours, -1, 1, thickness=cv2.FILLED)
+        masks.append((camera, observed.astype(bool), visible))
+    return masks
+
+
+def tray_goal_size(fixture, views, tray):
+    masks = tray_goal_masks(fixture, views, tray)
+    candidates = [(model.size, model.geometry, model.geometry.heights["flat_nut"]) for model in NUT_MODELS]
+    candidates.append((0, WASHER_GEOMETRY, .0025))
+    fits = []
+    for size, geometry, height in candidates:
+        center = fixture_transform(np.r_[tray, TABLE + .004 + height], fixture)
+        alternatives = []
+        for yaw in (fixture[2], fixture[2] + np.pi / 6):
+            vertices = geometry.vertices @ z_rotation(yaw).T + center
+            votes = []
+            for camera, observed, visible in masks:
+                expected = projected_mask(camera, vertices, observed.shape) & visible
+                votes.append(np.count_nonzero(expected & observed) / max(1, np.count_nonzero(expected | observed)))
+            alternatives.append(np.mean(sorted(votes)[-2:]))
+        fits.append((max(alternatives), size))
+    (score, size), (second, _) = sorted(fits, reverse=True)[:2]
+    return size if size and score >= .39 and score - second >= .028 else None
+
+
+def nut_silhouette_errors(source, model, masks):
+    vertices = model.geometry.vertices @ source.rotation.T + source.center
+    errors = []
+    for camera, shapes in masks:
+        pixels = camera.project(vertices)
+        support = (pixels @ DIRECTIONS.T).max(axis=0)
+        center = (pixels.min(axis=0) + pixels.max(axis=0)) * .5
+        nearby = [shape for shape in shapes if np.linalg.norm(shape.center - center) <= 13.]
+        if nearby:
+            errors.append(min(np.mean(np.abs(shape.support - support)) for shape in nearby))
+    return sorted(errors)
+
+
+def identify_tray_nut(obs, requested_size, tray):
+    fixture, views = observed_scene(obs)
+    if fixture is None:
+        return None
+    size = tray_goal_size(fixture, views, tray)
+    if size is None or (requested_size and requested_size != size):
+        return None
+    model = next(model for model in NUT_MODELS if model.size == size)
+    masks = source_masks(views)
+    source = fit_part("nut", masks, fixture, geometry=model.geometry)
+    errors = nut_silhouette_errors(source, model, masks) if source is not None else []
+    if source is not None and source.error <= 4.2 and len(errors) >= 2 and errors[1] < 4.0:
+        return fixture, model, source, False
+    rough = coarse_nut_source(model, masks, fixture)
+    if rough is not None:
+        return fixture, model, rough, False
+    if (source is not None and source.error < 4.5
+            and len(errors) >= 2 and errors[0] < 2.1 and errors[1] < 7.5):
+        return fixture, model, replace(source, mode="survey_only"), True
+    if model.size == 36 and source is not None and source.mode == "edge_nut" and source.error < 3.8:
+        fixed = nut_silhouette_errors(source, model, masks[1:])
+        if fixed and fixed[0] < 2.2:
+            return fixture, model, replace(source, mode="survey_edge"), True
+    return None
+
+
+def fit_m36_wrist_nut(obs, search, fixed):
+    camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    frame = decode(obs["images"]["wrist"])
+    gray = np.mean(frame, axis=2)
+    blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+    chroma = np.ptp(frame, axis=2)
+    masks = (
+        neutral_foreground(frame) & (gray > 100),
+        (gray > 85) & (blue >= red - 3) & (chroma < 17),
+        (gray > 81) & (blue >= red - 5) & (chroma < 22),
+    )
+    expected = search.center
+    mode = "flat_nut" if search.flattened else "edge_nut"
+    staged = (expected[:2], None) if search.flattened else None
+    radius = .032 if search.flattened else .044
+    candidates = []
+    for mask in masks:
+        shapes = silhouettes(mask)
+        if not shapes:
+            continue
+        centers = camera.on_plane(np.array([shape.center for shape in shapes]), expected[2])
+        nearby = [shape for shape, center in zip(shapes, centers)
+                  if np.linalg.norm(center[:2] - expected[:2]) < .057]
+        if not nearby:
+            continue
+        wrist = [(camera, nearby)]
+        for views in (wrist, wrist + fixed):
+            source = fit_part("nut", views, search.fixture, staged=staged, geometry=search.model.geometry)
+            if (source is None or source.mode != mode or source.error >= 4.25
+                    or np.linalg.norm(source.center[:2] - expected[:2]) >= radius):
+                continue
+            wrist_errors = nut_silhouette_errors(source, search.model, wrist)
+            fixed_errors = nut_silhouette_errors(source, search.model, fixed)
+            if wrist_errors and wrist_errors[0] < 3.45 and fixed_errors and fixed_errors[0] < 4.5:
+                candidates.append(source)
+    return min(candidates, key=lambda source: source.error, default=None)
+
+
+def confirm_tray_nut(obs, search):
+    fixture, views = observed_scene(obs)
+    if fixture is None:
+        return None
+    if search.close_view:
+        return fit_m36_wrist_nut(obs, search, source_masks(views[1:]))
+    if search.flattened:
+        source = fit_part("nut", source_masks(views), search.fixture, staged=(search.center, None),
+                          geometry=search.model.geometry)
+        if (source is not None and source.error < 4.2
+                and np.linalg.norm(source.center[:2] - search.center) < .050):
+            return source
+    else:
+        fixed = source_masks(views[1:])
+        source = locate_surveyed_nut(obs, search.fixture, search.model, search.center, coarse=True)
+        if (source is not None and source.error < 3.75
+                and np.linalg.norm(source.center[:2] - search.center[:2]) < .035):
+            if not search.require_fixed:
+                return source
+            errors = nut_silhouette_errors(source, search.model, fixed)
+            if errors and errors[0] < 4.5:
+                return source
+        if search.model.size == 36:
+            return fit_m36_wrist_nut(obs, search, fixed)
+    return None

@@ -17,6 +17,7 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
+from .tray_nut import TrayNutSearch, confirm_tray_nut, identify_tray_nut, requested_tray_nut
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
 from .vision import Part, fixture_transform, locate, wrist_camera
 
@@ -662,6 +663,9 @@ class FastenerPolicy(Policy):
     def plan(self, obs, initial_right=None):
         instruction = obs["instruction"].lower()
         task_id = obs.get("task_id")
+        nut_size = requested_tray_nut(instruction) if "nut" in instruction and "tray" in instruction else None
+        if nut_size is not None:
+            return self.plan_tray_nut(obs, nut_size) if initial_right is None else []
         if (task_id and task_id not in ("bolt_to_tray", "bolt_and_nut_to_fixture")
                 and any(term in instruction for term in ("hole", "bore", "pocket", "hex"))):
             if initial_right is not None:
@@ -759,6 +763,55 @@ class FastenerPolicy(Policy):
         if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
             return []
         return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
+
+    def plan_tray_nut(self, obs, size):
+        assignment = identify_tray_nut(obs, size, TRAY)
+        if assignment is None:
+            return []
+        fixture, model, source, require_fixed = assignment
+        if source.mode not in ("survey_only", "survey_edge"):
+            return self.move_tray_nut(fixture, model, source)
+        if source.mode == "survey_edge" and fixture_clearance(fixture, source.center[:2]) < .095:
+            return []
+        height = .265 if source.mode == "survey_edge" else .25
+        view = centered_survey(self.commanded, source.center, height, ([.45, -.51], [.84, -.04]))
+        if view:
+            self.tray_nut_search = TrayNutSearch(fixture, model, source.center, require_fixed=require_fixed)
+        return view
+
+    def move_tray_nut(self, fixture, model, source):
+        clearance = fixture_clearance(fixture, source.center[:2])
+        if source.mode == "edge_nut":
+            if clearance < .090:
+                return []
+            moves, center = tip_nut(self.commanded, fixture, source)
+            if moves:
+                self.tray_nut_search = TrayNutSearch(fixture, model, center, flattened=True)
+            return moves
+        if clearance < .075:
+            return []
+        axis = z_rotation(-pi / 2) @ source.rotation[:, 0]
+        diameter = 2 * model.radius
+        part = Part(source.center, axis, diameter, diameter, TABLE, TABLE + model.length, 0.)
+        try:
+            return build_skill(self.commanded, fixture, ("nut", "bolt_to_tray", part, TRAY), self.motion)
+        except ValueError:
+            return []
+
+    def resume_tray_nut(self, obs):
+        search = self.tray_nut_search
+        self.tray_nut_search = None
+        source = confirm_tray_nut(obs, search)
+        if source is not None:
+            return self.move_tray_nut(search.fixture, search.model, source)
+        if search.model.size != 36 or not search.flattened or search.close_view or obs["step"] >= 690:
+            return []
+        height = TABLE + search.model.geometry.heights["flat_nut"]
+        center = np.r_[search.center, height]
+        view = centered_survey(self.commanded, center, .268, ([.45, -.51], [.84, -.04]))
+        if view:
+            self.tray_nut_search = replace(search, center=center, close_view=True)
+        return view
 
     def retry_perched_bolt(self, obs):
         backgrounds = self.tray_backgrounds
@@ -1266,6 +1319,7 @@ class FastenerPolicy(Policy):
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
+            or self.tray_nut_search is not None
         )
 
     def start(self, obs):
@@ -1292,6 +1346,7 @@ class FastenerPolicy(Policy):
         self.washer_retry_pending = False
         self.washer_scan = None
         self.mixed_bore = None
+        self.tray_nut_search = None
         self.tray_backgrounds = None
         if obs["step"] != 0:
             return
@@ -1380,6 +1435,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.mixed_bore is not None:
             self.moves = self.resume_mixed_washer_bore(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.tray_nut_search is not None:
+            self.moves = self.resume_tray_nut(obs)
+            self.index = 0
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
@@ -1437,6 +1495,7 @@ class FastenerPolicy(Policy):
             self.washer_retry_pending = False
             self.washer_scan = None
             self.mixed_bore = None
+            self.tray_nut_search = None
             self.tray_backgrounds = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
