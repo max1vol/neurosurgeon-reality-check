@@ -395,24 +395,26 @@ def build_washer_seat(q, fixture, source, seat, motion, *, low_release=False):
         return []
 
 
-def survey_moves(q, palm):
+def survey_moves(q, palm, rotation=None):
     builder = PathBuilder(q)
     try:
-        builder.pose(palm, frames(HOME)[5], 1., .21, 8)
+        builder.pose(palm, frames(HOME)[5] if rotation is None else rotation, 1., .21, 8)
     except ValueError:
         return []
     return builder.moves
 
 
-def centered_survey(q, point, height, limits):
+def centered_survey(q, point, height, limits, *, yaw=0.):
     home, rotation = frames(HOME)[4:]
+    if yaw:
+        rotation = z_rotation(yaw) @ rotation
     reference = solve(HOME, np.r_[home[:2], height], rotation)
     if reference is None:
         return []
     pixels = np.array([[319.5, 179.5]])
     center = wrist_camera(reference).on_plane(pixels, point[2])[0, :2]
     xy = np.clip(point[:2] + home[:2] - center, *limits)
-    return survey_moves(q, np.r_[xy, height])
+    return survey_moves(q, np.r_[xy, height], rotation)
 
 
 def distant_bolt_needs_survey(bolt):
@@ -738,7 +740,7 @@ class FastenerPolicy(Policy):
                 continue
             scan = centered_survey(self.commanded, source.center, .27, ([.49, -.49], [.81, -.04]))
             if scan:
-                self.matching_source_scan = (fixture, items, index, False)
+                self.matching_source_scan = (fixture, items, index, 0)
                 return scan
             break
         if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
@@ -752,7 +754,7 @@ class FastenerPolicy(Policy):
         return self.matching_moves(self.commanded, fixture, items, solo_washer=len(items) == 1)
 
     def resume_matching_source_scan(self, obs):
-        fixture, items, index, second_view = self.matching_source_scan
+        fixture, items, index, view = self.matching_source_scan
         self.matching_source_scan = None
         seat, source = items[index]
         coarse = source.mode == "survey_only"
@@ -769,13 +771,19 @@ class FastenerPolicy(Policy):
             if ((displaced and refined.error + .40 >= source.error)
                     or (different_pose and refined.error + .15 >= source.error)):
                 refined = None
-        if refined is None and seat.kind == "nut" and not second_view:
-            # Move the arm's shadow across the table before looking again.
-            palm = frames(self.commanded)[4]
-            xy = np.clip(palm[:2] + [-.035, .055], [.49, -.49], [.81, -.04])
-            scan = survey_moves(self.commanded, np.r_[xy, palm[2]])
+        if refined is None and seat.kind == "nut":
+            scan = []
+            if view == 0:
+                # Move the arm's shadow across the table before looking again.
+                palm = frames(self.commanded)[4]
+                xy = np.clip(palm[:2] + [-.035, .055], [.49, -.49], [.81, -.04])
+                scan = survey_moves(self.commanded, np.r_[xy, palm[2]])
+            elif coarse and view == 1:
+                # A different viewing angle can expose the face of an edge nut.
+                scan = centered_survey(self.commanded, source.center, .27,
+                                       ([.49, -.49], [.81, -.04]), yaw=-pi / 3)
             if scan:
-                self.matching_source_scan = (fixture, items, index, True)
+                self.matching_source_scan = (fixture, items, index, view + 1)
                 return scan
         if refined is not None:
             items[index] = (seat, refined)
