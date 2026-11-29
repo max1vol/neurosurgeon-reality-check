@@ -12,6 +12,7 @@ from .vision import cyan, decode, wrist_camera
 
 THRESHOLDS = (78, 90, 102)
 BRIGHT_THRESHOLDS = (84, 92, 102)
+DIM_THRESHOLDS = (74, 80, 84)
 PATCH_RADIUS = np.array([68, 60])
 KERNEL = np.ones((3, 3), dtype=np.uint8)
 ROWS, COLS = np.ogrid[-60:61, -68:69]
@@ -74,10 +75,10 @@ def cyan_bore_angle(scores, angles):
 
 
 
-def bright_outline_angle(scores, angles, phase):
+def bright_outline_angle(scores, angles, phase, *, minimum_margin=.012, minimum_similarity=.76):
     margins = scores[1] - scores[0]
     side = int(margins[0] > 0.)
-    if np.min(margins * (1 if side else -1)) < .012 or np.min(scores[side]) < .76:
+    if np.min(margins * (1 if side else -1)) < minimum_margin or np.min(scores[side]) < minimum_similarity:
         return None
     fitted = np.degrees(angles[side])
     center = float(np.median(fitted))
@@ -125,4 +126,12 @@ def held_nut_yaw(obs, aperture):
     limits = [(threshold, chroma) for threshold in BRIGHT_THRESHOLDS for chroma in (19, 32)]
     scores, angles = silhouette_fits(patch, camera, center, low, opening, phase, limits)
     angle = bright_outline_angle(scores, angles, phase)
+    if angle is not None:
+        return opening + angle
+    if not cyan_bore and contrast >= 45. and .386 < aperture < .3965:
+        # The bore can show the dark table rather than the cyan block.
+        limits = [(threshold, chroma) for threshold in DIM_THRESHOLDS for chroma in (19, 32)]
+        scores, angles = silhouette_fits(patch, camera, center, low, opening, phase, limits)
+        if np.min(np.max(scores[:, :2], axis=0)) >= .83:
+            angle = bright_outline_angle(scores, angles, phase, minimum_margin=.016, minimum_similarity=.742)
     return opening + angle if angle is not None else None
