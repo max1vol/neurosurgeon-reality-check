@@ -50,6 +50,7 @@ class BoreStage:
     seat: SeatModel
     expected: tuple[np.ndarray, float]
     remaining: list[tuple[SeatModel, SourcePose]]
+    over_washer: bool = False
 
 
 @dataclass(frozen=True)
@@ -355,17 +356,17 @@ def tip_nut(q, fixture, source):
     return builder.moves, center
 
 
-def build_washer_seat(q, fixture, source, seat, motion, *, solo=False):
+def build_washer_seat(q, fixture, source, seat, motion, *, low_release=False):
     grip = yaw_for_opening(z_rotation(fixture[2])[:, 0], frames(q)[5])
     pick = np.r_[source.center[:2], TABLE + .134]
-    release_height = .132 if solo else .143
+    release_height = .132 if low_release else .143
     release = fixture_transform(np.r_[seat, BLOCK_TOP + release_height], fixture)
-    if solo:
+    if low_release:
         # Compensate for the offset of a washer held by this grasp.
         release += (.0025, -.001, 0.)
     try:
         return transfer(q, pick, grip, release, grip, motion["close_steps"], .78, .22,
-                        preopen=None if solo else .49).moves
+                        preopen=None if low_release else .49).moves
     except ValueError:
         return []
 
@@ -442,7 +443,7 @@ def build_large_bore_path(q, fixture, source, priors, seat):
 
 
 def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050,
-                    *, check_pickup=False, retry=False):
+                    *, check_pickup=False, retry=False, over_washer=False):
     if shaft_length > .09:
         return build_large_bore_path(q, fixture, source, priors, seat)
     axis = source.rotation[:, 0]
@@ -453,6 +454,8 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
     for height, clear_table in ((.031, True), (.039, False)) if staged else ((.039, False), (.031, True)):
         extra_height = min((shaft_length - .050) / 2, .010)
         release_height = BLOCK_TOP + height + extra_height
+        if over_washer:
+            release_height -= .008
         destination = fixture_transform(np.r_[seat, release_height], fixture)
         for opening in (base, base @ np.diag([-1., -1., 1.])):
             for tilt in (.49, .68, .36, .87, .96, 1.03):
@@ -665,13 +668,21 @@ class FastenerPolicy(Policy):
             if seat.kind == "nut":
                 path = build_nut_path(q, fixture, source, self.motion["nut_to_fixture"], seat=seat.center)
             elif seat.kind == "washer":
-                path = build_washer_seat(q, fixture, source, seat.center, self.motion["bolt_to_tray"], solo=solo_washer)
+                next_seat = items[index + 1][0] if index + 1 < len(items) else None
+                stacked = (seat.size == 24 and next_seat is not None and next_seat.kind == "bolt"
+                           and next_seat.size == seat.size and next_seat.center == seat.center)
+                path = build_washer_seat(q, fixture, source, seat.center, self.motion["bolt_to_tray"],
+                                         low_release=solo_washer or stacked)
             else:
-                path = build_bore_path(q, fixture, source, self.motion, seat=seat.center, shaft_length=seat.length)
+                previous_seat = items[index - 1][0] if index else None
+                over_washer = (seat.size == 24 and previous_seat is not None and previous_seat.kind == "washer"
+                               and previous_seat.size == seat.size and previous_seat.center == seat.center)
+                path = build_bore_path(q, fixture, source, self.motion, seat=seat.center,
+                                       shaft_length=seat.length, over_washer=over_washer)
                 if not path:
                     path, expected = lay_bolt_flat(q, source, self.motion, seat.geometry.heights["flat_bolt"])
                     if path:
-                        self.bore_stage = BoreStage(fixture, seat, expected, items[index + 1:])
+                        self.bore_stage = BoreStage(fixture, seat, expected, items[index + 1:], over_washer)
                         moves.extend(path)
                         break
             if not path:
@@ -687,7 +698,7 @@ class FastenerPolicy(Policy):
         if source is None:
             return []
         moves = build_bore_path(self.commanded, stage.fixture, source, self.motion, staged=True,
-                                seat=model.center, shaft_length=model.length)
+                                seat=model.center, shaft_length=model.length, over_washer=stage.over_washer)
         if moves:
             moves.extend(self.matching_moves(moves[-1].q, stage.fixture, stage.remaining))
         return moves
