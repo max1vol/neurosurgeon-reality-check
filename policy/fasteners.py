@@ -64,6 +64,7 @@ class FixtureScan:
     sources: dict[str, SourcePose]
     staged: tuple[np.ndarray, float] | None
     focus: tuple[str, SourcePose] | None
+    staged_oblique: bool = False
 
 
 @dataclass(frozen=True)
@@ -932,6 +933,13 @@ class FastenerPolicy(Policy):
         if "bolt" in sources:
             return build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
                                    staged=True, check_pickup=True)
+        if not scan.staged_oblique and obs["step"] < 850:
+            # Center a second wrist view on the setdown when the usual view misses it.
+            point = np.r_[scan.staged[0], TABLE + .010]
+            moves = centered_survey(self.commanded, point, .255, ([.42, -.50], [.83, -.04]), yaw=-pi / 3)
+            if moves:
+                self.fixture_scan = replace(scan, staged_oblique=True)
+                return moves
         return []
 
     def fixture_moves(self, fixture, sources):
