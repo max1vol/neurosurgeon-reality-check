@@ -388,14 +388,16 @@ def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=T
     return builder
 
 
-def build_nut_path(q, fixture, source, motion, park=True, seat=NUT_POCKET):
+def build_nut_path(q, fixture, source, motion, park=True, seat=NUT_POCKET, *, edge_approach_open=None):
     target = fixture_transform(np.r_[seat, TABLE + .134], fixture)
     seat_yaw = fixture[2] + pi / 2
     initial = frames(q)[5]
     normal = source.rotation[:, 2]
     approach_open = 1.
     if source.mode == "edge_nut":
-        if fixture_clearance(fixture, source.center[:2]) < .085:
+        if edge_approach_open is not None:
+            approach_open = edge_approach_open
+        elif fixture_clearance(fixture, source.center[:2]) < .085:
             approach_open = .62
         if normal[0] < 0:
             normal = -normal
@@ -1494,6 +1496,9 @@ class FastenerPolicy(Policy):
         bolt = sources.get("bolt")
         if nut is not None:
             if nut.mode == "edge_nut":
+                direct = self.direct_edge_grasp_from_hole(fixture, nut, bolt, observed)
+                if direct:
+                    return direct + self.bolt_moves(HOME, fixture, bolt, observed)
                 moves, center = tip_nut(self.commanded, fixture, nut)
                 if moves:
                     self.nut_stage = NutStage(fixture, center, self.bolt_moves(HOME, fixture, bolt, observed))
@@ -1503,6 +1508,24 @@ class FastenerPolicy(Policy):
         q = moves[-1].q if moves else self.commanded
         moves.extend(self.bolt_moves(q, fixture, bolt, observed))
         return moves
+
+    def direct_edge_grasp_from_hole(self, fixture, nut, bolt, observed):
+        if (observed.get("task_id") != "bolt_and_nut_to_fixture" or observed["step"] != 0
+                or bolt is None or bolt.mode != "leaning_bolt"
+                or fixture_clearance(fixture, nut.center[:2]) < .095):
+            return []
+        from .edge_nut_hole import edge_nut_from_hole
+        edge = edge_nut_from_hole(observed, fixture, nut)
+        if edge is None:
+            return []
+        opening = .62
+        moves = build_nut_path(self.commanded, fixture, edge, self.motion["nut_to_fixture"],
+                               edge_approach_open=opening)
+        if not moves:
+            return []
+        settle = Waypoint(self.commanded, opening, 10, .18)
+        path = [settle, *moves]
+        return path if self.clears_nut_pickup(fixture, path) else []
 
     def bolt_moves(self, q, fixture, bolt, observed):
         if bolt is None:
