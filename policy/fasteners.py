@@ -13,9 +13,11 @@ from scipy.spatial.transform import Rotation, Slerp
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate_bolt_setdowns,
-                          clear_nut_setdowns, coarse_bolt_source, locate_matching_seats, locate_staged_part,
-                          locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
-                          paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
+                          bolt_is_nearer_tray, clear_nut_setdowns, coarse_bolt_source, confirmed_fixture_pair_views,
+                          locate_matching_seats, locate_staged_part,
+                          locate_surveyed_bolt, locate_surveyed_nut, matches_unordered_fixture_pair,
+                          observed_scene, opposite_bolt_fit, ordered_fixture_reference, paired_long_bolt_survey_point,
+                          separated_bolt_survey_angles, source_masks, visually_seated_m16)
 from .held_nut import HeldNutModel
 from .m16_rim import M16RimCalibration
 from . import mixed_bolts, mixed_nuts, mixed_tray
@@ -145,6 +147,7 @@ class Waypoint:
     verify_late_retry: bool = False
     m16_centering_limit: float = 0.
     verify_washer_hold: bool = False
+    settle_flat_nut_grasp: bool = False
 
 
 def action(delta, gripper):
@@ -468,6 +471,9 @@ def build_nut_path(q, fixture, source, motion, park=True, seat=NUT_POCKET, *, ed
         except ValueError:
             continue
         if seat == NUT_POCKET:
+            if source.mode == "flat_nut" and approach_open == 1. and fixture_clearance(fixture, source.center[:2]) >= .10:
+                close = path.lift_start - 1
+                path.moves[close] = replace(path.moves[close], settle_flat_nut_grasp=True)
             cut = path.release_start
             corner_aperture = .378 if source.mode == "edge_nut" else .394
             switch = NutRelease(fixture, target, release_depth, seat_yaw,
@@ -768,6 +774,10 @@ class FastenerPolicy(Policy):
         rim_file = path.with_name("m16_rim.json")
         self.m16_rim = M16RimCalibration.load(rim_file) if rim_file.is_file() else None
         self.episode_id = None
+        self.fixture_pair_route = False
+        self.ordered_fixture_reference = None
+        self.ordered_fixture = None
+        self.ordered_nut_pending = False
 
     def nut_release_action(self, q, release, aperture):
         if self.release_model is None:
@@ -778,6 +788,8 @@ class FastenerPolicy(Policy):
     def plan(self, obs, initial_right=None):
         instruction = obs["instruction"].lower()
         task_id = obs.get("task_id")
+        if self.ordered_fixture_reference:
+            return self.plan_ordered_fixture(obs)
         if washer_stack.requested(instruction):
             if initial_right is not None:
                 return []
@@ -837,8 +849,33 @@ class FastenerPolicy(Policy):
             if moves:
                 return moves
         fixture, targets = locate(obs, initial_right, self.pose_model)
+        # The normal stereo crop misses tall bolts at the far edge of the table.
+        far_bolt = False
+        if initial_right is None and fixture is not None and not targets and re.fullmatch(
+                r"(?:put|place|move) (?:the )?bolt (?:in|into|to) (?:the )?tray\.?",
+                " ".join(instruction.split())):
+            _, far = locate(obs, pose_model=lambda _: True, expanded_source=True)
+            targets = [p for p in far if p.center[1] < -.435 and abs(p.axis[2]) >= .90
+                       and p.span > .075 and fixture_clearance(fixture, p.center[:2]) > .105]
+            far_bolt = bool(targets)
         if initial_right is not None and self.blocked_tray_images is not None:
             return self.rescan_blocked_tray_pickup(obs, initial_right, fixture, targets)
+        # A washer at the edge can still have a consistent silhouette in two cameras.
+        if (initial_right is None and fixture is not None and not targets
+                and re.fullmatch(r"(?:put|place|move) (?:the )?washer (?:in|into|to) (?:the )?tray\.?",
+                                 " ".join(instruction.split()))):
+            center = locate_table_washer(obs, min_y=-.515)
+            if center is not None and fixture_clearance(fixture, center) > .105:
+                part = Part(np.r_[center, TABLE + .003], np.array([1., 0., 0.]), .060, .060,
+                            TABLE, TABLE + .006, 0.)
+                try:
+                    item = ("washer", "bolt_to_tray", part, TRAY)
+                    path = build_skill(self.commanded, fixture, item, self.motion, check_washer_lift=True)
+                except ValueError:
+                    path = []
+                if path and not tray_pickup_overlaps_block(self.commanded, fixture, path, 1.):
+                    self.washer_retry_pending = True
+                    return path
         moves = []
         if fixture is not None:
             for item in requested_skills(obs["instruction"], targets):
@@ -861,6 +898,8 @@ class FastenerPolicy(Policy):
                         path = build_skill(self.commanded if not moves else HOME, fixture, item, self.motion,
                                            tilt, check_washer_lift=check_lift)
                     except ValueError:
+                        continue
+                    if far_bolt and tray_pickup_overlaps_block(self.commanded, fixture, path, 1.):
                         continue
                     if (initial_right is None and task_id == "bolt_to_tray" and kind == "bolt"
                             and part.span >= .100 and abs(part.axis[2]) < .45
@@ -1634,6 +1673,29 @@ class FastenerPolicy(Policy):
             return self.resurvey_staged_bolt(scan)
         return []
 
+    def plan_ordered_fixture(self, obs):
+        if self.ordered_fixture is None:
+            return []
+        fixture, bolt, _, _ = self.ordered_fixture
+        moves = [] if bolt.mode == "leaning_bolt" else self.fixture_bore_path(self.commanded, fixture, bolt)
+        if not moves:
+            moves, self.staged_bolt = self.stage_fixture_bolt(self.commanded, fixture, bolt, obs, verify=True)
+        self.ordered_nut_pending = bool(moves)
+        return moves
+
+    def resume_ordered_nut(self, obs):
+        self.ordered_nut_pending = False
+        fixture, _, initial_nut, initial_views = self.ordered_fixture
+        if (obs["step"] >= 910 or obs["proprio"]["gripper"] <= .91
+                or not visually_seated_m16(obs, fixture, initial_views)):
+            return []
+        _, sources = locate_fixture_sources(obs)
+        nut = sources.get("nut")
+        if (nut is None or nut.error >= 4.
+                or np.linalg.norm(nut.center[:2] - initial_nut.center[:2]) >= .028):
+            return []
+        return self.fixture_moves(fixture, {"nut": nut}, obs)
+
     def fixture_moves(self, fixture, sources, observed):
         moves = []
         nut = sources.get("nut")
@@ -1707,6 +1769,16 @@ class FastenerPolicy(Policy):
         if alternate is not None:
             return lay_bolt_flat(q, bolt, self.motion, spots=alternate, verify_fixture=verify_fixture,
                                  retry_empty_stage=retry_empty_stage)
+        if observed.get("task_id") == "bolt_and_nut_to_fixture":
+            extra = (.457, -.328)
+            if fixture_clearance(fixture, np.asarray(extra)) >= .110:
+                centers.append(extra)
+            clear = alternate_bolt_setdowns(observed, expected, centers, protect_regrasp=True)
+            if clear:
+                moves, staged = lay_bolt_flat(q, bolt, self.motion, spots=clear, verify_fixture=verify_fixture,
+                                              retry_empty_stage=retry_empty_stage)
+                if moves:
+                    return moves, staged
         return path, expected
 
     def retry_empty_staged_pickup(self, pickup):
@@ -2090,6 +2162,7 @@ class FastenerPolicy(Policy):
             or self.tray_nut_search is not None or self.standing_tray_scan is not None
             or self.tray_pair_scan is not None or self.mixed_bolt_bore is not None or self.mixed_nuts is not None
             or self.washer_stack_scan is not None or self.mixed_tray is not None or self.named_tray_bolt is not None
+            or self.ordered_nut_pending
         )
 
     def start(self, obs):
@@ -2098,6 +2171,7 @@ class FastenerPolicy(Policy):
         self.moves = []
         self.index = 0
         self.waiting = 0
+        self.flat_nut_apertures = ()
         self.gripper = 1.
         self.tracking_errors = 0
         self.recovery_target = None
@@ -2132,6 +2206,7 @@ class FastenerPolicy(Policy):
         self.mixed_tray = None
         self.washer_stack_scan = None
         self.m16_rim_shift = None
+        self.ordered_nut_pending = False
         if obs["step"] != 0:
             return
         from .head_down_tray import begin, specified_size
@@ -2139,7 +2214,8 @@ class FastenerPolicy(Policy):
         if standing_size is not None:
             self.moves, self.standing_tray_scan = begin(self.commanded, obs, standing_size)
             return
-        if self.m16_rim is not None and obs.get("task_id") == "bolt_and_nut_to_fixture":
+        if (self.m16_rim is not None and obs.get("task_id") == "bolt_and_nut_to_fixture"
+                and not self.ordered_fixture_reference):
             self.m16_rim_shift = self.m16_rim.release_offset(obs)
         self.moves = self.plan(obs)
         if self.moves:
@@ -2154,9 +2230,37 @@ class FastenerPolicy(Policy):
         self.initial_right = obs["images"]["right"]
         self.moves = builder.moves
 
+    def confirm_ordered_fixture(self, obs):
+        scene = confirmed_fixture_pair_views(obs)
+        if scene is None:
+            return None
+        fixture, views = scene
+        _, sources = locate_fixture_sources(obs)
+        bolt, nut = sources.get("bolt"), sources.get("nut")
+        if bolt is None or nut is None or bolt.error >= 4.2 or nut.error >= 4.2:
+            return None
+        if (self.ordered_fixture_reference == "nearer_tray"
+                and not bolt_is_nearer_tray(fixture, views, bolt, nut, TRAY)):
+            return None
+        return fixture, bolt, nut, views
+
     def act(self, obs):
         step = obs["step"]
-        if self.episode_id != obs["episode_id"]:
+        new_episode = self.episode_id != obs["episode_id"]
+        if new_episode:
+            self.ordered_fixture_reference = None
+            self.ordered_fixture = None
+            if step == 0 and obs["task_id"] != "bolt_to_tray":
+                self.ordered_fixture_reference = ordered_fixture_reference(obs["instruction"])
+                if self.ordered_fixture_reference:
+                    self.ordered_fixture = self.confirm_ordered_fixture(obs)
+            self.fixture_pair_route = self.ordered_fixture is not None or (
+                step == 0 and obs["task_id"] not in ("bolt_to_tray", "bolt_and_nut_to_fixture")
+                and matches_unordered_fixture_pair(obs)
+            )
+        if self.fixture_pair_route:
+            obs = dict(obs, task_id="bolt_and_nut_to_fixture")
+        if new_episode:
             self.start(obs)
         if step not in self.actions:
             self.actions[step] = self.next_action(obs)
@@ -2265,6 +2369,11 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves) and self.tray_nut_search is not None:
             self.moves = self.resume_tray_nut(obs)
+            self.index = 0
+        if (self.index >= len(self.moves) and self.ordered_nut_pending
+                and all(state is None for state in (self.staged_bolt, self.fixture_scan, self.bolt_retry,
+                                                    self.late_retry_survey, self.unreachable_bolt_scan))):
+            self.moves = self.resume_ordered_nut(obs)
             self.index = 0
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
@@ -2375,9 +2484,18 @@ class FastenerPolicy(Policy):
         self.commanded += delta
         self.gripper = target.gripper
         distance = np.max(np.abs(target.q - measured))
+        aperture = obs["proprio"]["gripper"]
+        settled = False
+        if (target.settle_flat_nut_grasp and obs.get("task_id") == "bolt_and_nut_to_fixture"
+                and distance < .008 and np.max(np.abs(obs["proprio"]["joint_vel"])) < .025
+                and .345 < aperture < .375):
+            self.flat_nut_apertures = (*self.flat_nut_apertures[-2:], aperture)
+            samples = self.flat_nut_apertures
+            settled = self.waiting >= 11 and len(samples) == 3 and max(samples) - min(samples) <= .0008
+        else:
+            self.flat_nut_apertures = ()
         if np.max(np.abs(self.commanded - target.q)) <= 1e-5 and (distance < .028 or self.waiting > 45):
-            if self.waiting >= target.dwell:
-                aperture = obs["proprio"]["gripper"]
+            if self.waiting >= target.dwell or settled:
                 if target.verify_washer_hold and (distance >= .028 or not .39 < aperture < .51):
                     # Keep the uncertain grasp over the source rather than carrying it to the standing bolt.
                     del self.moves[self.index + 1:]

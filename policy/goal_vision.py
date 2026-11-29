@@ -6,7 +6,7 @@ import re
 import cv2
 import numpy as np
 
-from .arm import TABLE, z_rotation
+from .arm import HOME, TABLE, z_rotation
 from .fixture_vision import DIRECTIONS, PartGeometry, SourcePose, fit_part, left_camera, prism, ring, silhouettes
 from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform, mask_at, neutral_foreground, wrist_camera
 
@@ -82,6 +82,91 @@ def observed_scene(obs):
     return fixture, views
 
 
+def matches_unordered_fixture_pair(obs):
+    """Use the two confirmed goal seats to select the M16 and M30 fixture planner."""
+    instruction = obs["instruction"].lower()
+    parts = re.findall(r"\b(?:bolts?|nuts?|washers?)\b", instruction)
+    other_requirements = (r"\b(?:first|then|before|after|last|followed|order|"
+                          r"tray|stack|leave|keep|avoid|without|remove|empty|loose|do not|don't)\b")
+    if (sorted(parts) != ["bolt", "nut"] or re.search(other_requirements, instruction)
+            or re.search(r"\bm\s*\d+\b", instruction) or " and " not in instruction
+            or "pocket" not in instruction or not any(term in instruction for term in ("hole", "bore"))):
+        return False
+
+    return confirmed_fixture_pair_views(obs) is not None
+
+
+def confirmed_fixture_pair_views(obs):
+    fixture, views = observed_scene(obs)
+    if fixture is None or len(views) != 3:
+        return None
+    for target in (M16_BORE_MODEL, M30_POCKET_MODEL):
+        support = seat_evidence(target, fixture, views)
+        if support < .50:
+            return None
+        competing = max(seat_evidence(seat, fixture, views) for seat in SEATS
+                        if seat.kind == target.kind and seat is not target)
+        if support - competing < .20:
+            return None
+    return fixture, views
+
+
+def ordered_fixture_reference(instruction):
+    first, separator, second = instruction.lower().partition(", then ")
+    if not separator or not re.match(r"(?:put|place|insert|seat)\b", first):
+        return None
+    if (not re.search(r"\b(?:hole|bore)\b", first) or not re.search(r"\bnut\b", second)
+            or not re.search(r"\bpocket\b", second)
+            or re.search(r"\b(?:first|before|after|last|keep|avoid|without|remove|leave|washers?)\b", instruction.lower())
+            or re.search(r"\b(?:bolts?|tray|then)\b", second)
+            or re.search(r"\b(?:nuts?|pocket)\b", first)):
+        return None
+    if re.search(r"\b(?:smaller|shorter)(?: of the two)? bolts?\b", first):
+        return "smaller"
+    if re.search(r"\bbolt nearer the tray\b", first):
+        return "nearer_tray"
+    return None
+
+
+def bolt_is_nearer_tray(fixture, views, bolt, nut, tray_center):
+    # The unused bolt remains visible in the goal, so the source difference
+    # masks would erase the very part needed to check the relative instruction.
+    masks = [(camera, silhouettes(neutral_foreground(current))) for camera, current, _ in views]
+    tray = fixture_transform(np.r_[tray_center, TABLE + .01], fixture)[:2]
+    target_distance = np.linalg.norm(bolt.center[:2] - tray)
+    distances = []
+    for model in SEATS:
+        if model.kind != "bolt" or model is M16_BORE_MODEL:
+            continue
+        other = fit_part("bolt", masks, fixture, geometry=model.geometry, exclude=(bolt.center, nut.center))
+        if (other is not None and other.error < 4.3 and bolt_fit_view_count(other, model, masks) >= 2
+                and np.linalg.norm(other.center[:2] - bolt.center[:2]) >= .068):
+            distances.append(np.linalg.norm(other.center[:2] - tray))
+    return bool(distances and min(distances) - target_distance >= .055)
+
+
+def visually_seated_m16(obs, fixture, initial_views):
+    center = fixture_transform(np.r_[M16_BORE_MODEL.center, TABLE + M16_BORE_MODEL.visible_height], fixture)
+    rim = center + np.column_stack((ring(.8 * M16_BORE_MODEL.radius, 24), np.zeros(24)))
+    votes = 0
+    for name, (camera, before, goal) in zip(("wrist", "left", "right"), initial_views):
+        if name == "wrist" and np.max(np.abs(np.asarray(obs["proprio"]["joint_pos"]) - HOME)) >= .015:
+            continue
+        mask = np.zeros(goal.shape[:2], dtype=np.uint8)
+        cv2.fillConvexPoly(mask, np.rint(camera.project(rim)).astype(np.int32), 1)
+        before, reference = before.astype(np.int16), goal.astype(np.int16)
+        required = mask.astype(bool) & ~cyan(goal) & (goal.mean(axis=2) > 62.)
+        required &= np.mean(np.abs(before - reference), axis=2) > 18.
+        if np.count_nonzero(required) < 12:
+            continue
+        live = decode(obs["images"][name]).astype(np.int16)
+        visible = ~cyan(live) & (live.mean(axis=2) > 63.) & (np.ptp(live, axis=2) < 47)
+        close_to_goal = np.mean(np.abs(live - reference), axis=2) < 42.
+        changed = np.mean(np.abs(live - before), axis=2) > 14.
+        votes += np.mean((visible & close_to_goal & changed)[required]) >= .55
+    return votes >= 2
+
+
 def source_masks(views):
     return [(camera, silhouettes(changed_pixels(current, goal, 0))) for camera, current, goal in views]
 
@@ -147,15 +232,21 @@ def clear_nut_setdowns(obs, centers):
     return clear
 
 
-def alternate_bolt_setdowns(obs, staged, centers):
+def alternate_bolt_setdowns(obs, staged, centers, *, protect_regrasp=False):
     _, views = observed_scene(obs)
     if len(views) != 3:
         return None
     masks = [(camera, neutral_foreground(current)) for camera, current, _ in views]
     xy, heading = staged
     # Allow for displacement as the M16 settles on the table.
-    samples = np.stack(np.meshgrid(np.arange(-.042, .043, .004), np.arange(-.022, .023, .004),
-                                   np.arange(TABLE + .004, TABLE + .034, .004), indexing="ij"), axis=-1)
+    if protect_regrasp:
+        # Account for the space beside the shaft taken by the open pads on the second grasp.
+        axes = (np.arange(-.058, .059, .008), np.arange(-.079, .080, .008),
+                np.arange(TABLE + .004, TABLE + .042, .008))
+    else:
+        axes = (np.arange(-.042, .043, .004), np.arange(-.022, .023, .004),
+                np.arange(TABLE + .004, TABLE + .034, .004))
+    samples = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1)
     samples = samples.reshape(-1, 3)
     samples[:, :2] = samples[:, :2] @ z_rotation(np.radians(heading))[:2, :2].T
 
@@ -172,7 +263,8 @@ def alternate_bolt_setdowns(obs, staged, centers):
 
     original = votes_at(xy)
     # Look for foreground at the same table location in all three views.
-    if original is None or np.count_nonzero(original == 3) < 64:
+    minimum_votes = 48 if protect_regrasp else 64
+    if original is None or np.count_nonzero(original == 3) < minimum_votes:
         return None
     alternatives = []
     for center in centers:

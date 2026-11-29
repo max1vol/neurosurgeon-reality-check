@@ -232,7 +232,7 @@ def bolt_pose_features(planar, tripod, spatial):
     ])
 
 
-def locate(obs, initial_right=None, pose_model=None):
+def locate(obs, initial_right=None, pose_model=None, *, expanded_source=False):
     wrist = decode(obs["images"]["wrist"])
     right = decode(initial_right if initial_right is not None else obs["images"]["right"])
     wrist_goal, right_goal = (decode(obs["goal"][name]) for name in ("wrist", "right"))
@@ -258,21 +258,26 @@ def locate(obs, initial_right=None, pose_model=None):
     if fixture_task:
         return pose, flat[:2] if initial_right is not None else []
 
+    grid = GRID
+    if expanded_source:
+        xs, ys, zs = GRID_AXES
+        far_y = np.arange(-.53, ys[0] - .001, VOXEL_SPACING)
+        grid = np.stack(np.meshgrid(xs, np.r_[far_y, ys], zs, indexing="ij"), axis=-1)
     wrist_visible = mask_at(cv2.dilate(right_mask.astype(np.uint8), None, iterations=3).astype(bool),
-                            tripod.project(GRID))
-    wrist_visible[wrist_visible] = mask_at(wrist_mask, wrist_cam.project(GRID[wrist_visible]))
+                            tripod.project(grid))
+    wrist_visible[wrist_visible] = mask_at(wrist_mask, wrist_cam.project(grid[wrist_visible]))
     # Remove the fixture's volume while retaining parts that overhang its footprint.
-    local = (GRID[..., :2] - pose[:2]) @ z_rotation(pose[2])[:2, :2]
+    local = (grid[..., :2] - pose[:2]) @ z_rotation(pose[2])[:2, :2]
     on_block = ((local[..., 0] > -.026) & (local[..., 0] < .126)
-                & (GRID[..., 2] <= TABLE + .115))
+                & (grid[..., 2] <= TABLE + .115))
     on_tray = ((local[..., 0] > -.125) & (local[..., 0] <= -.026)
-               & (GRID[..., 2] <= TABLE + .021))
+               & (grid[..., 2] <= TABLE + .021))
     wrist_visible &= ~((on_block | on_tray) & (np.abs(local[..., 1]) < .116))
     labels, count = ndimage.label(wrist_visible, structure=CONNECTIVITY)
     sizes = np.bincount(labels.ravel(), minlength=count + 1)
     parts = []
     for idx in np.flatnonzero(sizes[1:] >= 16) + 1:
-        cloud = GRID[labels == idx]
+        cloud = grid[labels == idx]
         center = np.mean(cloud, axis=0)
         _, basis = np.linalg.eigh(np.cov(cloud, rowvar=False))
         axis = basis[:, -1]

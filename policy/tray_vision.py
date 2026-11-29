@@ -162,7 +162,7 @@ def locate_edge_washer(obs):
     return fixture, washer
 
 
-def locate_table_washer(obs):
+def locate_table_washer(obs, *, min_y=-.482):
     names = ("wrist", "right", "left")
     goals = {name: decode(obs["goal"][name]) for name in names}
     calibration = calibrate(goals["wrist"], goals["right"])
@@ -184,7 +184,7 @@ def locate_table_washer(obs):
         for shape in silhouettes(mask):
             center = camera.on_plane(shape.center[None, :], TABLE + .0025)[0, :2]
             relative = (center - fixture[:2]) @ world_to_fixture
-            if (6. < shape.radius < 48. and .448 < center[0] < .92 and -.482 < center[1] < .250
+            if (6. < shape.radius < 48. and .448 < center[0] < .92 and min_y < center[1] < .250
                     and (abs(relative[0]) > .152 or abs(relative[1]) > .141)):
                 candidates.append((center, shape))
         views.append((camera, candidates))
