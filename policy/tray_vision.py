@@ -157,3 +157,67 @@ def locate_edge_washer(obs):
             best_error = error
             washer = (fit.x[:3], washer_edge_rotation(*fit.x[3:])[:, 2])
     return fixture, washer
+
+
+def locate_table_washer(obs):
+    names = ("wrist", "right", "left")
+    goals = {name: decode(obs["goal"][name]) for name in names}
+    calibration = calibrate(goals["wrist"], goals["right"])
+    if calibration is None:
+        return None
+    fixture, _, right = calibration
+    wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    left = left_camera(right.focal, fixture, goals["left"])
+    world_to_fixture = z_rotation(fixture[2])[:2, :2]
+    kernel = np.ones((3, 3), np.uint8)
+    views = []
+    for name, camera in zip(names, (wrist, right, left)):
+        image, goal = decode(obs["images"][name]), goals[name]
+        delta = np.abs(image.astype(np.int16) - goal)
+        changed = (np.max(delta, axis=2) > 27) & (np.mean(delta, axis=2) > 13)
+        mask = cv2.morphologyEx((changed & ~cyan(image) & ~cyan(goal)).astype(np.uint8), cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        candidates = []
+        for shape in silhouettes(mask):
+            center = camera.on_plane(shape.center[None, :], TABLE + .0025)[0, :2]
+            relative = (center - fixture[:2]) @ world_to_fixture
+            if (6. < shape.radius < 48. and .448 < center[0] < .92 and -.482 < center[1] < .055
+                    and (abs(relative[0]) > .152 or abs(relative[1]) > .141)):
+                candidates.append((center, shape))
+        views.append((camera, candidates))
+
+    best, position = np.inf, None
+    for index, (camera, shapes) in enumerate(views):
+        for guess, shape in shapes:
+            pairs = [(camera, shape)]
+            for other, (alternate, candidates) in enumerate(views):
+                if index == other:
+                    continue
+                nearby = [(center, candidate) for center, candidate in candidates
+                          if np.linalg.norm(center - guess) < .047]
+                if nearby:
+                    _, match = min(nearby, key=lambda entry: np.linalg.norm(entry[0] - guess))
+                    pairs.append((alternate, match))
+            if len(pairs) < 2:
+                continue
+
+            def residual(center):
+                points = WASHER_GEOMETRY.vertices + [*center, TABLE + .0025]
+                return np.array([(cam.project(points) @ DIRECTIONS.T).max(axis=0) - observed.support
+                                 for cam, observed in pairs])
+
+            fit = least_squares(lambda center: residual(center).ravel(), guess,
+                                bounds=(guess - .042, guess + .042), loss="soft_l1", f_scale=2., max_nfev=24)
+            error = np.mean(np.abs(residual(fit.x)), axis=1)
+            matched = np.flatnonzero(error < 2.6)
+            if len(matched) < 2:
+                continue
+            if len(matched) < len(pairs):
+                # The wrist often sees a clipped arc. Refit using complete silhouettes.
+                fit = least_squares(lambda center: residual(center)[matched].ravel(), fit.x,
+                                    bounds=(fit.x - .020, fit.x + .020), loss="soft_l1", f_scale=2., max_nfev=20)
+                error = np.mean(np.abs(residual(fit.x)), axis=1)
+            rank = np.mean(error[matched]) - .30 * len(matched)
+            if np.max(error[matched]) < 2.6 and rank < best:
+                best, position = rank, fit.x
+    return position

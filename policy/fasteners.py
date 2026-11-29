@@ -15,8 +15,8 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, locate_ma
                           locate_surveyed_bolt, locate_surveyed_nut)
 from .held_nut import HeldNutModel
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
-from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt
-from .vision import fixture_transform, locate, wrist_camera
+from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
+from .vision import Part, fixture_transform, locate, wrist_camera
 
 TRAY = (-.0735, 0.)
 SMALL_BORE = (.0072, .0035)
@@ -679,9 +679,23 @@ class FastenerPolicy(Policy):
         if fixture is None:
             return []
         items = requested_skills(obs["instruction"], parts)
-        if len(items) != 1 or items[0][0] != "washer":
+        part = items[0][2] if len(items) == 1 and items[0][0] == "washer" else None
+        if obs.get("task_id") == "bolt_to_tray":
+            center = locate_table_washer(obs)
+            if center is not None and (part is None or np.linalg.norm(part.center[:2] - center) > .007):
+                axis = np.array([.013, 1., 0.]) if part is None else part.axis
+                part = Part(np.r_[center, TABLE + .003], axis, .060, .060, TABLE, TABLE + .006, 0.)
+            elif part is not None and obs["step"] < 520 and fixture_clearance(fixture, part.center[:2]) > .105:
+                camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+                px, py = camera.project(part.center)
+                if not (20. <= px <= 620. and 20. <= py <= 340.):
+                    survey = centered_survey(self.commanded, part.center, .25, ([.49, -.52], [.86, -.035]))
+                    if survey:
+                        self.washer_scan = (obs["images"]["right"], part.center[:2])
+                        return survey
+        if part is None:
             return []
-        part = items[0][2]
+        item = ("washer", "bolt_to_tray", part, TRAY)
         local = (part.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
         if abs(local[0]) < .155 and abs(local[1]) < .145:
             return []
@@ -697,8 +711,25 @@ class FastenerPolicy(Policy):
             if distance < .082 * abs(opening @ normal) + .016:
                 wall_opening = turn @ [-normal[1], normal[0], 0.]
         try:
-            return build_skill(self.commanded, fixture, items[0], self.motion, align_washer=False,
+            return build_skill(self.commanded, fixture, item, self.motion, align_washer=False,
                                wall_opening=wall_opening)
+        except ValueError:
+            return []
+
+    def resume_washer_scan(self, obs):
+        initial_right, expected = self.washer_scan
+        self.washer_scan = None
+        fixture, parts = locate(obs, initial_right)
+        if fixture is None:
+            return []
+        nearby = [part for part in parts if part.width > .044 and np.linalg.norm(part.center[:2] - expected) < .047]
+        if not nearby or fixture_clearance(fixture, nearby[0].center[:2]) < .105:
+            return []
+        part = nearby[0]
+        opening = np.array([-part.axis[1], part.axis[0], 0.])
+        try:
+            item = ("washer", "bolt_to_tray", part, TRAY)
+            return build_skill(self.commanded, fixture, item, self.motion, wall_opening=opening)
         except ValueError:
             return []
 
@@ -999,7 +1030,7 @@ class FastenerPolicy(Policy):
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
-            or self.tray_backgrounds is not None
+            or self.tray_backgrounds is not None or self.washer_scan is not None
         )
 
     def start(self, obs):
@@ -1021,6 +1052,7 @@ class FastenerPolicy(Policy):
         self.matching_survey = None
         self.matching_source_scan = None
         self.washer_retry_pending = False
+        self.washer_scan = None
         self.tray_backgrounds = None
         if obs["step"] != 0:
             return
@@ -1084,6 +1116,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.tray_backgrounds is not None:
             self.moves = self.retry_perched_bolt(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.washer_scan is not None:
+            self.moves = self.resume_washer_scan(obs)
+            self.index = 0
         if self.index >= len(self.moves) and self.washer_retry_pending:
             self.moves = self.retry_washer(obs) or self.retry_block_washer(obs)
             self.index = 0
@@ -1141,6 +1176,7 @@ class FastenerPolicy(Policy):
             self.matching_survey = None
             self.matching_source_scan = None
             self.washer_retry_pending = False
+            self.washer_scan = None
             self.tray_backgrounds = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
