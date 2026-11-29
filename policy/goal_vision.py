@@ -197,6 +197,38 @@ def coarse_nut_source(model, masks, fixture):
     return None
 
 
+def coarse_long_bolt_source(model, masks, fixture, claimed):
+    # A long part can split into highlights in one camera but still have a
+    # corroborated center. Use this estimate only to aim the wrist.
+    height = TABLE + model.geometry.heights["flat_bolt"]
+    local_rotation = z_rotation(fixture[2])[:2, :2]
+    templates = [model.geometry.vertices @ z_rotation(angle).T
+                 for angle in np.arange(8) * pi / 4]
+    estimates = []
+    for i, (camera, shapes) in enumerate(masks):
+        for shape in shapes:
+            point = camera.on_plane(shape.center[None, :], height)[0]
+            x, y = point[:2]
+            if not (.40 < x < .96 and -.57 < y < .035):
+                continue
+            if any(np.linalg.norm(point[:2] - other[:2]) < .07 for other in claimed):
+                continue
+            relative = (point[:2] - fixture[:2]) @ local_rotation
+            if abs(relative[0]) < .13 and abs(relative[1]) < .12:
+                continue
+            radii = [np.linalg.norm(np.ptp(camera.project(template + point), axis=0)) / 2
+                     for template in templates]
+            if .37 * min(radii) < shape.radius < 1.4 * max(radii):
+                estimates.append((i, point, shape.radius >= .66 * min(radii)))
+    pairs = [(np.linalg.norm(p - q), (p + q) / 2)
+             for i, p, full_p in estimates for j, q, full_q in estimates if j > i and (full_p or full_q)]
+    if pairs:
+        distance, center = min(pairs, key=lambda pair: pair[0])
+        if distance < .036:
+            return SourcePose(center, np.eye(3), "survey_only", 8.)
+    return None
+
+
 def locate_matching_seats(obs):
     instruction = obs["instruction"].lower()
     kinds = re.findall(r"\b(bolt|nut|washer)s?\b", instruction)
@@ -231,18 +263,24 @@ def locate_matching_seats(obs):
         if (model.kind == "nut" and model.size == 36 and evidence >= .55
                 and (source is None or source.error >= 4.75)):
             source = coarse_nut_source(model, masks, fixture) or source
-        if source is not None:
-            candidates.append((evidence, model, source))
+        confirm_long_bolt = model.kind == "bolt" and model.size == 30 and evidence >= .55
+        if source is not None or confirm_long_bolt:
+            candidates.append((evidence, model, source, confirm_long_bolt))
     if count > 1:
-        candidates.sort(key=lambda item: item[2].error)
+        candidates.sort(key=lambda item: item[2].error if item[2] is not None else float("inf"))
     actions = []
-    for evidence, model, source in candidates:
+    for evidence, model, source, confirm_long_bolt in candidates:
         if len(actions) == count:
             break
         claimed = [previous.center for _, previous in actions]
-        if any(np.linalg.norm(source.center[:2] - other[:2]) < .039 for other in claimed):
+        if source is not None and any(np.linalg.norm(source.center[:2] - other[:2]) < .039 for other in claimed):
             source = fit_part(model.kind, masks, fixture, geometry=model.geometry, exclude=claimed)
         fit_limit = 4.75 if evidence >= .55 else 3.6
+        if confirm_long_bolt and (source is None or source.error >= 3.2):
+            rough = coarse_long_bolt_source(model, masks, fixture, claimed)
+            if rough is not None and (source is None or source.error >= fit_limit
+                                      or np.linalg.norm(source.center[:2] - rough.center[:2]) > .055):
+                source = rough
         if source is not None and (source.mode == "survey_only" or source.error < fit_limit):
             actions.append((model, source))
     # The goal ranks candidate seats by visual evidence. Preserve an explicit

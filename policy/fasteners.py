@@ -812,10 +812,10 @@ class FastenerPolicy(Policy):
         coarse = source.mode == "survey_only"
         if seat.kind == "nut":
             refined = locate_surveyed_nut(obs, fixture, seat, source.center, coarse=coarse)
-            if coarse and refined is not None and refined.error >= 4.35:
-                refined = None
         else:
             refined = locate_surveyed_bolt(obs, fixture, seat, source.center)
+        if coarse and refined is not None and refined.error >= 4.35:
+            refined = None
         if seat.kind == "nut" and refined is not None:
             # A contradictory view must fit better than the original pose.
             displaced = np.linalg.norm(refined.center[:2] - source.center[:2]) > .055
@@ -854,9 +854,14 @@ class FastenerPolicy(Policy):
     def matching_moves(self, start, fixture, items, *, solo_washer=False):
         moves = []
         for index, (seat, source) in enumerate(items):
-            if source.mode == "survey_only":
-                continue
             q = moves[-1].q if moves else start
+            if source.mode == "survey_only":
+                if seat.kind == "bolt":
+                    scan = centered_survey(q, source.center, .27, ([.49, -.49], [.81, -.04]))
+                    if scan:
+                        self.matching_source_scan = (fixture, items[index:], 0, 0)
+                        return moves + scan
+                continue
             if (moves and items[index - 1][0].kind == "nut" and items[index - 1][0].size == 36
                     and seat.kind == "bolt" and seat.size == 30 and source.error >= 2.12
                     and abs(source.rotation[0, 0]) < .34):
