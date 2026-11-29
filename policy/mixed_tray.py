@@ -203,6 +203,21 @@ def retry_empty_washer(q, obs, state, motion):
     return moves, replace(state, scan=replace(scan, first_center=grasp), washer_empty=False, washer_retried=True)
 
 
+def confirm_bolt_from_another_wrist_view(q, obs, state, observed, viewpoint):
+    scan = state.scan
+    if (state.bolt_size != 24 or scan.retargeted or scan.observation is not None
+            or observed is None or viewpoint is None or observed.error >= 2.8 or obs["step"] >= 670
+            or np.linalg.norm(observed.center[:2] - scan.expected[:2]) >= .040
+            or arm.fixture_clearance(scan.fixture, observed.center[:2]) < .115):
+        return [], None
+    moves = arm.centered_survey(q, observed.center, .267, ([.44, -.53], [.90, -.04]), yaw=.97)
+    if (not moves or arm.pickup_crosses_fixture(q, moves[0].q, 1., scan.fixture, check_home=True)
+            or np.linalg.norm(wrist_camera(moves[-1].q).origin - viewpoint) < .062):
+        return [], None
+    updated = replace(scan, expected=observed.center, observation=observed, viewpoint=viewpoint, retargeted=True)
+    return moves, replace(state, scan=updated)
+
+
 def finish(q, obs, state, motion):
     scan = state.scan
     if obs["step"] >= 820:
@@ -228,9 +243,15 @@ def finish(q, obs, state, motion):
         moves = focus(q, scan.expected)
         return (moves, replace(state, surveying=True)) if moves else ([], None)
     source, observed, viewpoint = close_confirmation(obs, state.bolt_size, scan)
+    if scan.retargeted:
+        if (observed is None or np.linalg.norm(viewpoint - scan.viewpoint) < .055
+                or np.linalg.norm(observed.center[:2] - scan.observation.center[:2]) >= .012
+                or abs(observed.rotation[:, 0] @ scan.observation.rotation[:, 0]) <= .93):
+            return [], None
+        source = observed
     if source is None:
         if scan.oblique:
-            return [], None
+            return confirm_bolt_from_another_wrist_view(q, obs, state, observed, viewpoint)
         moves = focus(q, scan.expected, oblique=True)
         if (moves and observed is not None
                 and np.linalg.norm(wrist_camera(moves[-1].q).origin - viewpoint) < .060):
