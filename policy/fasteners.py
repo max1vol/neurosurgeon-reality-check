@@ -919,6 +919,13 @@ class FastenerPolicy(Policy):
             self.fixture_scan = FixtureScan(obs["images"].copy(), fixture, sources, staged, focus)
         return moves
 
+    def resurvey_staged_bolt(self, scan):
+        point = np.r_[scan.staged[0], TABLE + .010]
+        moves = centered_survey(self.commanded, point, .255, ([.42, -.50], [.83, -.04]), yaw=-pi / 3)
+        if moves:
+            self.fixture_scan = replace(scan, staged_oblique=True)
+        return moves
+
     def resume_fixture_scan(self, obs):
         scan = self.fixture_scan
         self.fixture_scan = None
@@ -952,11 +959,7 @@ class FastenerPolicy(Policy):
                                    staged=True, check_pickup=True)
         if not scan.staged_oblique and obs["step"] < 850:
             # Center a second wrist view on the setdown when the usual view misses it.
-            point = np.r_[scan.staged[0], TABLE + .010]
-            moves = centered_survey(self.commanded, point, .255, ([.42, -.50], [.83, -.04]), yaw=-pi / 3)
-            if moves:
-                self.fixture_scan = replace(scan, staged_oblique=True)
-                return moves
+            return self.resurvey_staged_bolt(scan)
         return []
 
     def fixture_moves(self, fixture, sources):
@@ -1194,8 +1197,15 @@ class FastenerPolicy(Policy):
             self.moves = []
             self.index = 0
             if "bolt" in sources:
-                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
-                                             staged=True, check_pickup=True)
+                bolt = sources["bolt"]
+                planned_axis = z_rotation(np.radians(staged[1]))[:, 0]
+                if bolt.error > 3.75 and bolt.rotation[:, 0] @ planned_axis < .88 and obs["step"] < 825:
+                    # Recheck a weak fit that disagrees with the direction of the setdown.
+                    scan = FixtureScan(obs["images"].copy(), fixture, sources, staged, None)
+                    self.moves = self.resurvey_staged_bolt(scan)
+                if not self.moves:
+                    self.moves = build_bore_path(self.commanded, fixture, bolt, self.motion,
+                                                 staged=True, check_pickup=True)
             elif fixture is not None:
                 self.moves = self.survey_fixture(obs, fixture, {}, staged)
         if self.index >= len(self.moves) and self.tray_backgrounds is not None:
