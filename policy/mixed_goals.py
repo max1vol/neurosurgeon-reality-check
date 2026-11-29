@@ -7,10 +7,10 @@ import numpy as np
 from scipy import ndimage
 
 from .arm import TABLE
-from .fixture_vision import DIRECTIONS, SourcePose, fit_part, ring
+from .fixture_vision import DIRECTIONS, SourcePose, fit_part, ring, silhouettes
 from .goal_vision import M16_BORE_MODEL, WASHER_GEOMETRY, locate_matching_seats, observed_scene, source_masks
 from .tray_vision import locate_table_washer
-from .vision import Part, cyan, fixture_transform, mask_at
+from .vision import Part, cyan, decode, fixture_transform, mask_at, neutral_foreground, wrist_camera
 
 TRAY_VOLUME = np.stack(np.meshgrid(np.arange(-.121, -.025, .004), np.arange(-.111, .112, .004),
                                    np.arange(TABLE + .006, TABLE + .055, .004), indexing="ij"), axis=-1)
@@ -24,6 +24,7 @@ class MixedWasherBore:
     bolt: SourcePose
     bore_clause: str
     close_view: bool = False
+    initial_view: bool = False
 
 
 def washer_bore_clause(instruction):
@@ -73,7 +74,7 @@ def tray_has_washer(fixture, views):
     return count > 0 and np.max(np.bincount(labels.ravel())[1:]) >= 128
 
 
-def corroborated_m16(source, views):
+def corroborated_m16(source, views, *, minimum=2):
     vertices = M16_BORE_MODEL.geometry.vertices @ source.rotation.T + source.center
     matches = 0
     for camera, shapes in source_masks(views):
@@ -83,7 +84,7 @@ def corroborated_m16(source, views):
         if any(np.linalg.norm(shape.center - center) < 13.
                and np.mean(np.abs(shape.support - support)) < 4.2 for shape in shapes):
             matches += 1
-    return matches >= 2
+    return matches >= minimum
 
 
 def identify_mixed_washer_bore(obs):
@@ -104,12 +105,12 @@ def identify_mixed_washer_bore(obs):
         # A cropped washer can resemble a small bolt. Claim the washer before fitting again.
         bolt = fit_part("bolt", source_masks(views), fixture, geometry=M16_BORE_MODEL.geometry,
                         exclude=(np.r_[center, TABLE + .0025],))
-    if (bolt is None or bolt.error >= 4.5 or np.linalg.norm(center - bolt.center[:2]) < .075
-            or not corroborated_m16(bolt, views)):
+    if bolt is None or bolt.error >= 4.5 or np.linalg.norm(center - bolt.center[:2]) < .075:
         return True, None
+    initial_view = not corroborated_m16(bolt, views)
     washer = Part(np.r_[center, TABLE + .003], np.array([0., 1., 0.]), .060, .060,
                   TABLE, TABLE + .006, 0.)
-    return True, MixedWasherBore(fixture, washer, bolt, clause)
+    return True, MixedWasherBore(fixture, washer, bolt, clause, initial_view=initial_view)
 
 
 def confirm_mixed_bore(obs, plan):
@@ -129,3 +130,36 @@ def confirm_mixed_bore(obs, plan):
     source = fit_part("bolt", source_masks(views), fixture, geometry=M16_BORE_MODEL.geometry,
                       exclude=(plan.washer.center,))
     return source if consistent(source) else None
+
+
+def fit_mixed_bolt_survey(obs, plan):
+    frame = decode(obs["images"]["wrist"])
+    gray = np.mean(frame, axis=2)
+    blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+    # The neutral steel can remain visible when arm shadows suppress local contrast.
+    steel = (gray > 90) & (blue >= red - 4) & (np.ptp(frame, axis=2) < 19)
+    masks = (neutral_foreground(frame) & (gray > 118), steel)
+    camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    fixture, views = observed_scene(obs)
+    if fixture is None:
+        return None
+    good = []
+    for mask in masks:
+        shapes = silhouettes(mask)
+        if not shapes:
+            continue
+        points = camera.on_plane(np.array([shape.center for shape in shapes]), plan.bolt.center[2])
+        nearby = [shape for shape, point in zip(shapes, points)
+                  if np.linalg.norm(point[:2] - plan.bolt.center[:2]) < .072]
+        source = fit_part("bolt", [(camera, nearby)], fixture, staged=(plan.bolt.center[:2], None),
+                          survey_camera=camera, geometry=M16_BORE_MODEL.geometry)
+        if source is None:
+            continue
+        heading = source.rotation[:, 0] @ plan.bolt.rotation[:, 0]
+        # Require a fixed view in addition to the close wrist silhouette.
+        fixed = corroborated_m16(source, views[1:], minimum=1)
+        distance = np.linalg.norm(source.center[:2] - plan.bolt.center[:2])
+        if (source.error < 3.55 and distance < .028 and heading >= .88 and fixed
+                and np.linalg.norm(source.center[:2] - plan.washer.center[:2]) >= .075):
+            good.append(source)
+    return min(good, key=lambda source: source.error, default=None)

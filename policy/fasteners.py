@@ -14,7 +14,7 @@ from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, locate_matching_seats,
                           locate_staged_part, locate_surveyed_bolt, locate_surveyed_nut, opposite_bolt_fit)
 from .held_nut import HeldNutModel
-from .mixed_goals import confirm_mixed_bore, identify_mixed_washer_bore
+from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
 from .vision import Part, fixture_transform, locate, wrist_camera
@@ -713,6 +713,11 @@ class FastenerPolicy(Policy):
         fixture = mixed.fixture
         if min(fixture_clearance(fixture, part.center[:2]) for part in (mixed.washer, mixed.bolt)) < .065:
             return []
+        if mixed.initial_view:
+            view = centered_survey(self.commanded, mixed.bolt.center, .25, ([.44, -.52], [.83, -.04]))
+            if view:
+                self.mixed_bore = mixed
+            return view
         try:
             item = ("washer", "bolt_to_tray", mixed.washer, TRAY)
             moves = build_skill(self.commanded, fixture, item, self.motion)
@@ -724,12 +729,25 @@ class FastenerPolicy(Policy):
     def resume_mixed_washer_bore(self, obs):
         mixed = self.mixed_bore
         self.mixed_bore = None
+        if mixed.initial_view:
+            source = fit_mixed_bolt_survey(obs, mixed)
+            if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
+                return []
+            builder = PathBuilder(self.commanded)
+            try:
+                builder.target(HOME, 1., 6, .21)
+                item = ("washer", "bolt_to_tray", mixed.washer, TRAY)
+                moves = build_skill(HOME, mixed.fixture, item, self.motion)
+            except ValueError:
+                return []
+            self.mixed_bore = replace(mixed, initial_view=False, bolt=source)
+            return builder.moves + moves
         if mixed.close_view:
             source = locate_surveyed_bolt(obs, mixed.fixture, M16_BORE_MODEL, mixed.bolt.center)
             if (source is None or source.error > 3.55
                     or np.linalg.norm(source.center[:2] - mixed.bolt.center[:2]) > .028
                     or source.rotation[:, 0] @ mixed.bolt.rotation[:, 0] < .88):
-                return []
+                source = fit_mixed_bolt_survey(obs, mixed)
         else:
             source = confirm_mixed_bore(obs, mixed)
             if source is None and obs["step"] < 740:
