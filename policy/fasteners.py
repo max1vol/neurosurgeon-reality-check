@@ -12,8 +12,9 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, locate_matching_seats,
-                          locate_staged_part, locate_surveyed_bolt, locate_surveyed_nut, opposite_bolt_fit)
+from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, coarse_bolt_source,
+                          locate_matching_seats, locate_staged_part, locate_surveyed_bolt,
+                          locate_surveyed_nut, observed_scene, opposite_bolt_fit, source_masks)
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
@@ -96,6 +97,7 @@ class Waypoint:
     speed: float
     nut_release: NutRelease | None = None
     bolt_pickup: BoltPickup | None = None
+    mixed_washer_lift: bool = False
 
 
 def action(delta, gripper):
@@ -172,7 +174,8 @@ def axis_orientation(part, kind):
     return axis if part.asymmetry >= 0 else -axis
 
 
-def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True, wall_opening=None):
+def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True, wall_opening=None,
+                check_washer_lift=False):
     kind, skill, part, seat = item
     motion = priors[skill]
     speed = float(np.clip(motion["travel_m_s"], .12, .27))
@@ -260,6 +263,8 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
     transit = above.copy()
     transit[2] = carried[2]
     builder.line(transit, grip_rot, 0., speed)
+    if check_washer_lift:
+        builder.moves[-1] = replace(builder.moves[-1], mixed_washer_lift=True)
     builder.line(carried, grip_rot, 0., speed)
     builder.line(carried, drop_rot, 0., min(speed, .12))
     builder.line(release, drop_rot, 0., min(speed, .095))
@@ -728,7 +733,7 @@ class FastenerPolicy(Policy):
             return view
         try:
             item = ("washer", "bolt_to_tray", mixed.washer, TRAY)
-            moves = build_skill(self.commanded, fixture, item, self.motion)
+            moves = build_skill(self.commanded, fixture, item, self.motion, check_washer_lift=True)
         except ValueError:
             return []
         self.mixed_bore = mixed
@@ -745,11 +750,17 @@ class FastenerPolicy(Policy):
             try:
                 builder.target(HOME, 1., 6, .21)
                 item = ("washer", "bolt_to_tray", mixed.washer, TRAY)
-                moves = build_skill(HOME, mixed.fixture, item, self.motion)
+                moves = build_skill(HOME, mixed.fixture, item, self.motion, check_washer_lift=True)
             except ValueError:
                 return []
             self.mixed_bore = replace(mixed, initial_view=False, bolt=source)
             return builder.moves + moves
+        if mixed.washer_empty:
+            mixed = replace(mixed, washer_empty=False)
+            retry = self.retry_mixed_washer(obs, mixed)
+            if retry:
+                self.mixed_bore = mixed
+                return retry
         if mixed.close_view:
             source = locate_surveyed_bolt(obs, mixed.fixture, M16_BORE_MODEL, mixed.bolt.center)
             if (source is None or source.error > 3.55
@@ -766,6 +777,35 @@ class FastenerPolicy(Policy):
         if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
             return []
         return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
+
+    def park_after_empty_mixed_washer(self):
+        mixed = self.mixed_bore
+        self.mixed_bore = replace(mixed, washer_empty=True)
+        if pickup_crosses_fixture(self.commanded, HOME, 1., mixed.fixture):
+            return
+        builder = PathBuilder(self.commanded)
+        try:
+            builder.target(HOME, 1., 7, .20)
+        except ValueError:
+            return
+        self.moves[self.index + 1:] = builder.moves
+
+    def retry_mixed_washer(self, obs, mixed):
+        if obs["step"] >= 540:
+            return []
+        center = locate_table_washer(obs)
+        if (center is None or np.linalg.norm(center - mixed.washer.center[:2]) > .018
+                or np.linalg.norm(center - mixed.bolt.center[:2]) < .075
+                or fixture_clearance(mixed.fixture, center) < .105):
+            return []
+        # Offset the pickup heading while retaining the tray release angle.
+        axis = z_rotation(mixed.fixture[2] + pi / 4)[:, 0]
+        washer = replace(mixed.washer, center=np.r_[center, TABLE + .003], axis=axis)
+        try:
+            return build_skill(self.commanded, mixed.fixture, ("washer", "bolt_to_tray", washer, TRAY),
+                               self.motion, align_washer=False)
+        except ValueError:
+            return []
 
     def plan_tray_nut(self, obs, size):
         assignment = identify_tray_nut(obs, size, TRAY)
@@ -958,6 +998,21 @@ class FastenerPolicy(Policy):
                     if scan:
                         self.matching_pair_scan = (fixture, items, center, obs["images"].copy())
                         return scan
+            if (items[0][0].size == 24 and items[1][0].size == 16 and items[1][1].error >= 3.8
+                    and not re.search(r"\b(?:first|then|before|after|last)\b", obs["instruction"], re.IGNORECASE)):
+                medium, small = items[0][1], items[1][1]
+                raw_small = locate_staged_part(obs, items[1][0], None)
+                if (raw_small is not None and raw_small.error < 4.1
+                        and np.linalg.norm(raw_small.center[:2] - medium.center[:2]) < .030
+                        and np.linalg.norm(raw_small.center[:2] - small.center[:2]) > .075
+                        and raw_small.rotation[:, 0] @ medium.rotation[:, 0] < -.80):
+                    center = (medium.center + raw_small.center) / 2
+                    scan = centered_survey(self.commanded, center, .27,
+                                           ([.49, -.49], [.81, -.04]), yaw=pi / 3)
+                    if scan:
+                        self.matching_pair_scan = (fixture, items, center, obs["images"].copy())
+                        return scan
+                    return []
             # Once the first bolt leaves the pickup area, its silhouette
             # cannot be reused by the fit for the second bolt.
             moves = self.matching_moves(self.commanded, fixture, items[:1])
@@ -1019,6 +1074,8 @@ class FastenerPolicy(Policy):
     def resume_matching_pair_scan(self, obs):
         fixture, items, center, parked = self.matching_pair_scan
         self.matching_pair_scan = None
+        if items[0][0].size == 24:
+            return self.resume_reverse_bolt_pair(obs, fixture, items, center, parked)
         (small, _), (medium, _) = items
         small_close = locate_surveyed_bolt(obs, fixture, small, center)
         medium_close = locate_surveyed_bolt(obs, fixture, medium, center)
@@ -1039,6 +1096,22 @@ class FastenerPolicy(Policy):
             moves = self.matching_moves(HOME, fixture, items)
         return [Waypoint(HOME, 1., 5, .21)] + moves
 
+    def resume_reverse_bolt_pair(self, obs, fixture, items, center, parked):
+        (medium, _), (small, _) = items
+        small_close = locate_surveyed_bolt(obs, fixture, small, center)
+        medium_close = locate_surveyed_bolt(obs, fixture, medium, center)
+        if (small_close is None or small_close.error >= 3.85
+                or fixture_clearance(fixture, small_close.center[:2]) < .065
+                or (medium_close is not None and small_close.error + .65 >= medium_close.error)):
+            return []
+        _, views = observed_scene(dict(obs, images=parked))
+        remaining = coarse_bolt_source(medium, source_masks(views), fixture, (small_close.center,))
+        targets = [(small, small_close)]
+        if remaining is not None:
+            targets.append((medium, remaining))
+        return [Waypoint(HOME, 1., 5, .21)] + self.matching_moves(
+            HOME, fixture, targets, bolt_survey_yaw=pi / 3)
+
     def resume_matching_survey(self, obs):
         fixture, (seat, source), require_clearance = self.matching_survey
         self.matching_survey = None
@@ -1048,13 +1121,15 @@ class FastenerPolicy(Policy):
             source = refreshed
         return self.matching_moves(self.commanded, fixture, [(seat, source)])
 
-    def matching_moves(self, start, fixture, items, *, solo_washer=False):
+    def matching_moves(self, start, fixture, items, *, solo_washer=False, bolt_survey_yaw=0.):
         moves = []
         for index, (seat, source) in enumerate(items):
             q = moves[-1].q if moves else start
             if source.mode == "survey_only":
                 if seat.kind == "bolt":
-                    scan = centered_survey(q, source.center, .27, ([.49, -.49], [.81, -.04]))
+                    min_y = -.52 if bolt_survey_yaw else -.49
+                    scan = centered_survey(q, source.center, .27, ([.49, min_y], [.81, -.04]),
+                                           yaw=bolt_survey_yaw)
                     if scan:
                         self.matching_source_scan = (fixture, items[index:], 0, 0)
                         return moves + scan
@@ -1563,6 +1638,9 @@ class FastenerPolicy(Policy):
         distance = np.max(np.abs(target.q - measured))
         if np.max(np.abs(self.commanded - target.q)) <= 1e-5 and (distance < .028 or self.waiting > 45):
             if self.waiting >= target.dwell:
+                if (target.mixed_washer_lift and self.mixed_bore is not None and distance < .028
+                        and obs["proprio"]["gripper"] < .105):
+                    self.park_after_empty_mixed_washer()
                 self.index += 1
                 self.waiting = 0
             else:

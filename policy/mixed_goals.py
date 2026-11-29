@@ -25,6 +25,7 @@ class MixedWasherBore:
     bore_clause: str
     close_view: bool = False
     initial_view: bool = False
+    washer_empty: bool = False
 
 
 def washer_bore_clause(instruction):

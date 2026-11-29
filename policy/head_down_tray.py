@@ -141,7 +141,10 @@ def finish(q, obs, scan, motion):
             return [], None
         moves = _scan_path(q, scan.model, parked.center[:2])
         if moves:
-            return moves, replace(scan, expected=parked.center[:2], prior=parked, surveyed_setdown=True)
+            # A strong parked fit can justify one further close view if the first fails.
+            center = parked.center[:2]
+            return moves, replace(scan, expected=center, prior=parked, alternate=center,
+                                  oblique=parked.error > 2.4, surveyed_setdown=True)
         return [], None
 
     frame = decode(obs['images']['wrist'])
