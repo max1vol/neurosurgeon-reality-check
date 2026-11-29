@@ -750,8 +750,13 @@ class FastenerPolicy(Policy):
         fixture, items, index, second_view = self.matching_source_scan
         self.matching_source_scan = None
         seat, source = items[index]
-        refine = locate_surveyed_nut if seat.kind == "nut" else locate_surveyed_bolt
-        refined = refine(obs, fixture, seat, source.center)
+        coarse = source.mode == "survey_only"
+        if seat.kind == "nut":
+            refined = locate_surveyed_nut(obs, fixture, seat, source.center, coarse=coarse)
+            if coarse and refined is not None and refined.error >= 4.35:
+                refined = None
+        else:
+            refined = locate_surveyed_bolt(obs, fixture, seat, source.center)
         if seat.kind == "nut" and refined is not None:
             # A contradictory view must fit better than the original pose.
             displaced = np.linalg.norm(refined.center[:2] - source.center[:2]) > .055
@@ -769,6 +774,8 @@ class FastenerPolicy(Policy):
                 return scan
         if refined is not None:
             items[index] = (seat, refined)
+        elif coarse:
+            del items[index]
         return self.matching_moves(self.commanded, fixture, items)
 
     def resume_matching_survey(self, obs):
@@ -782,6 +789,8 @@ class FastenerPolicy(Policy):
     def matching_moves(self, start, fixture, items, *, solo_washer=False):
         moves = []
         for index, (seat, source) in enumerate(items):
+            if source.mode == "survey_only":
+                continue
             q = moves[-1].q if moves else start
             if seat.kind == "nut":
                 path = build_nut_path(q, fixture, source, self.motion["nut_to_fixture"], seat=seat.center)

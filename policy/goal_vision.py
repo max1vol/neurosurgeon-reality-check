@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from .arm import TABLE, z_rotation
-from .fixture_vision import PartGeometry, fit_part, left_camera, prism, ring, silhouettes
+from .fixture_vision import PartGeometry, SourcePose, fit_part, left_camera, prism, ring, silhouettes
 from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform, neutral_foreground, wrist_camera
 
 
@@ -103,19 +103,56 @@ def locate_surveyed_bolt(obs, fixture, model, expected):
     return source if source is not None and np.linalg.norm(source.center[:2] - expected[:2]) <= .055 else None
 
 
-def locate_surveyed_nut(obs, fixture, model, expected):
+def locate_surveyed_nut(obs, fixture, model, expected, *, coarse=False):
     frame = decode(obs["images"]["wrist"])
     camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
-    steel = neutral_foreground(frame) & (np.mean(frame, axis=2) > 100)
-    shapes = silhouettes(steel)
-    if not shapes:
-        return None
-    # The initial silhouette may be partly hidden by the fixture. Allow a
-    # wider search in this closer view while excluding unrelated workpieces.
-    centers = camera.on_plane(np.array([shape.center for shape in shapes]), expected[2])
-    near = [shape for shape, center in zip(shapes, centers)
-            if np.linalg.norm(center[:2] - expected[:2]) <= .14]
-    return fit_part("nut", [(camera, near)], fixture, geometry=model.geometry)
+    gray = np.mean(frame, axis=2)
+    masks = [neutral_foreground(frame) & (gray > 100)]
+    radius = .14
+    if coarse:
+        blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+        # The gray nut stays distinct from the warmer table in the arm's shadow.
+        masks.insert(0, (gray > 85) & (blue >= red - 3) & (np.ptp(frame, axis=2) < 17))
+        radius = .055
+    for steel in masks:
+        shapes = silhouettes(steel)
+        if not shapes:
+            continue
+        # A reliable centroid gives a tighter search area for the closer view.
+        centers = camera.on_plane(np.array([shape.center for shape in shapes]), expected[2])
+        near = [shape for shape, center in zip(shapes, centers)
+                if np.linalg.norm(center[:2] - expected[:2]) <= radius]
+        source = fit_part("nut", [(camera, near)], fixture, geometry=model.geometry)
+        if source is not None and (not coarse or np.linalg.norm(source.center[:2] - expected[:2]) <= radius):
+            return source
+    return None
+
+
+def coarse_nut_source(model, masks, fixture):
+    # A two-camera position is enough to aim the wrist for a closer image.
+    height = TABLE + model.geometry.heights["edge_nut"]
+    estimates = []
+    local_rotation = z_rotation(fixture[2])[:2, :2]
+    footprint = np.column_stack((ring(model.radius, 12), np.zeros(12)))
+    for i, (camera, shapes) in enumerate(masks):
+        for shape in shapes:
+            point = camera.on_plane(shape.center[None, :], height)[0]
+            x, y = point[:2]
+            if not (.40 < x < .96 and -.57 < y < .035):
+                continue
+            relative = (point[:2] - fixture[:2]) @ local_rotation
+            if abs(relative[0]) < .13 and abs(relative[1]) < .12:
+                continue
+            radius = np.linalg.norm(np.ptp(camera.project(point + footprint), axis=0)) / 2
+            if .45 * radius < shape.radius < 1.5 * radius:
+                estimates.append((i, point))
+    pairs = [(np.linalg.norm(p - q), (p + q) / 2)
+             for i, p in estimates for j, q in estimates if j > i]
+    if pairs:
+        distance, center = min(pairs, key=lambda pair: pair[0])
+        if distance < .026:
+            return SourcePose(center, np.eye(3), "survey_only", 8.)
+    return None
 
 
 def locate_matching_seats(obs):
@@ -149,6 +186,9 @@ def locate_matching_seats(obs):
         if evidence < .16:
             continue
         source = fit_part(model.kind, masks, fixture, geometry=model.geometry)
+        if (model.kind == "nut" and model.size == 36 and evidence >= .55
+                and (source is None or source.error >= 4.75)):
+            source = coarse_nut_source(model, masks, fixture) or source
         if source is not None:
             candidates.append((evidence, model, source))
     if count > 1:
@@ -160,7 +200,8 @@ def locate_matching_seats(obs):
         claimed = [previous.center for _, previous in actions]
         if any(np.linalg.norm(source.center[:2] - other[:2]) < .039 for other in claimed):
             source = fit_part(model.kind, masks, fixture, geometry=model.geometry, exclude=claimed)
-        if source is not None and source.error < (4.75 if evidence >= .55 else 3.6):
+        fit_limit = 4.75 if evidence >= .55 else 3.6
+        if source is not None and (source.mode == "survey_only" or source.error < fit_limit):
             actions.append((model, source))
     # The goal ranks candidate seats by visual evidence. Preserve an explicit
     # part order in the instruction when it identifies distinct kinds.
