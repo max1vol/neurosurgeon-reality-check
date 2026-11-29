@@ -70,10 +70,26 @@ def confirmed_staged_heading(obs, parked_images, prior, fixture):
     camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
     foreground = neutral_foreground(frame) & (np.mean(frame, axis=2) > 118)
     views = [(camera, silhouettes(foreground))] + source_masks(parked[2:])
+    return corroborated_staged_heading(views, prior, fixture, survey_camera=camera)
+
+
+def corroborated_staged_wrist_heading(first, second, prior, fixture):
+    views = []
+    for image, joints in (first, second):
+        frame = decode(image)
+        camera = wrist_camera(np.asarray(joints))
+        foreground = neutral_foreground(frame) & (np.mean(frame, axis=2) > 95)
+        views.append((camera, silhouettes(foreground)))
+    if np.linalg.norm(views[0][0].origin - views[1][0].origin) < .09:
+        return None
+    return corroborated_staged_heading(views, prior, fixture)
+
+
+def corroborated_staged_heading(views, prior, fixture, *, survey_camera=None):
     axis = prior.rotation[:, 0]
     heading = degrees(atan2(axis[1], axis[0]))
     forward, reverse = [
-        fit_part("bolt", views, fixture, (prior.center[:2], yaw), camera, M16_BORE_MODEL.geometry)
+        fit_part("bolt", views, fixture, (prior.center[:2], yaw), survey_camera, M16_BORE_MODEL.geometry)
         for yaw in (heading, heading + 180)
     ]
     if (forward is None or reverse is None or forward.error > 2.2
@@ -94,7 +110,7 @@ def confirmed_staged_heading(obs, parked_images, prior, fixture):
     return forward
 
 
-def upright_staged_retry(q, source, fixture, motion):
+def upright_staged_retry(q, source, fixture, motion, *, step=None):
     axis = source.rotation[:, 0]
     # Raise the flat shaft with a vertical approach, then turn it upright at transit height.
     grip = arm.yaw_for_opening(np.cross(axis, arm.UP), arm.frames(q)[5])
@@ -126,6 +142,10 @@ def upright_staged_retry(q, source, fixture, motion):
     pickup = arm.BoltPickup(fixture, source, path.lift_end - path.lift_start, True)
     move = path.moves[path.lift_start]
     path.moves[path.lift_start] = replace(move, late_retry_pickup=pickup, verify_late_retry=True)
+    if step is not None:
+        ticks = estimated_ticks_to_release(q, path.moves)
+        if ticks is None or step + ticks + 32 >= 1200 or not checked_leg(q, path.moves[0], fixture):
+            return []
     return path.moves
 
 

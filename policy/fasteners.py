@@ -120,6 +120,7 @@ class BoltRetry:
     pickup: BoltPickup
     opposite_end: bool
     parked_images: dict[str, str] | None = None
+    high_views: tuple[tuple[str, list[float]], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1577,9 +1578,43 @@ class FastenerPolicy(Policy):
         self.moves[self.index:] = release + [replace(point, gripper=.49, bolt_pickup=None) for point in lift] + builder.moves
         self.bolt_retry = BoltRetry(pickup, wrong_end)
 
+    def survey_staged_retry(self, obs, retry, yaw):
+        from .late_empty_retry import checked_leg
+
+        # This route follows a measured empty pinch and opens fully while still high.
+        if self.gripper != 1. or obs["proprio"]["gripper"] < .93:
+            return []
+        fixture = retry.pickup.fixture
+        survey = centered_survey(self.commanded, retry.pickup.source.center, .255,
+                                  ([.42, -.52], [.83, -.04]), yaw=yaw)
+        if not survey or not checked_leg(self.commanded, survey[0], fixture):
+            return []
+        before = wrist_camera(np.asarray(obs["proprio"]["joint_pos"])).origin
+        if np.linalg.norm(wrist_camera(survey[-1].q).origin - before) < .09:
+            return []
+        self.bolt_retry = retry
+        return survey
+
+    def resume_staged_retry(self, obs, retry):
+        from .late_empty_retry import corroborated_staged_wrist_heading, upright_staged_retry
+
+        if self.gripper != 1. or obs["proprio"]["gripper"] < .93:
+            return []
+        view = obs["images"]["wrist"], obs["proprio"]["joint_pos"]
+        if not retry.high_views:
+            if obs["step"] >= 820:
+                return []
+            return self.survey_staged_retry(obs, replace(retry, high_views=(view,)), pi / 3)
+        pickup = retry.pickup
+        source = corroborated_staged_wrist_heading(retry.high_views[0], view, pickup.source, pickup.fixture)
+        return (upright_staged_retry(self.commanded, source, pickup.fixture, self.motion["bolt_to_fixture"],
+                                     step=obs["step"]) if source is not None else [])
+
     def retry_bolt_pickup(self, obs):
         retry = self.bolt_retry
         self.bolt_retry = None
+        if retry.high_views is not None:
+            return self.resume_staged_retry(obs, retry)
         pickup = retry.pickup
         center = pickup.source.center[:2]
         direction = pickup.source.rotation[:, 0]
@@ -1606,23 +1641,25 @@ class FastenerPolicy(Policy):
             if (same_direction is not None and np.linalg.norm(same_direction.center[:2] - center) < .040
                     and (bolt is None or same_direction.error + .20 < bolt.error)):
                 bolt = same_direction
-        if (bolt is None or np.linalg.norm(bolt.center[:2] - center) > .060
-                or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055):
+        missing_source = bolt is None or np.linalg.norm(bolt.center[:2] - center) > .060
+        if missing_source and (obs["task_id"] == "bolt_and_nut_to_fixture" and pickup.staged
+                               and not retry.opposite_end and retry.parked_images is not None
+                               and obs["step"] < 760 and pickup.source.mode == "flat_bolt"
+                               and pickup.source.error < 2.0 and fixture_clearance(pickup.fixture, center) >= .075):
+            return self.survey_staged_retry(obs, replace(retry, high_views=()), -pi / 3)
+        if missing_source or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055:
             return []
         if (obs["task_id"] == "bolt_and_nut_to_fixture" and pickup.staged and not retry.opposite_end
                 and retry.parked_images is not None and obs["step"] < 800
                 and pickup.source.mode == "flat_bolt" and pickup.source.error < 2.0
                 and bolt.rotation[:, 0] @ direction < -.80):
-            from .late_empty_retry import (checked_leg, confirmed_staged_heading, estimated_ticks_to_release,
-                                           upright_staged_retry)
+            from .late_empty_retry import confirmed_staged_heading, upright_staged_retry
 
             source = confirmed_staged_heading(obs, retry.parked_images, pickup.source, pickup.fixture)
             if source is not None:
                 checked = upright_staged_retry(self.commanded, source, pickup.fixture,
-                                              self.motion["bolt_to_fixture"])
-                estimate = estimated_ticks_to_release(self.commanded, checked)
-                if (checked and estimate is not None and obs["step"] + estimate + 32 < 1200
-                        and checked_leg(self.commanded, checked[0], pickup.fixture)):
+                                              self.motion["bolt_to_fixture"], step=obs["step"])
+                if checked:
                     return checked
         eligible = (obs["task_id"] == "bolt_and_nut_to_fixture" and bolt.mode == "flat_bolt"
                     and bolt.center[1] < -.43)
