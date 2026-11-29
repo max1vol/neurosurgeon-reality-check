@@ -9,7 +9,7 @@ from . import fasteners as arm
 from .fixture_vision import SourcePose, fit_part
 from .goal_vision import (SeatModel, bolt_fit_view_count, coarse_bolt_source, locate_surveyed_bolt,
                           observed_scene, seat_evidence, source_masks)
-from .tray_pair import (MODELS, TrayPairScan, close_confirmation, competing_size_error, focus,
+from .tray_pair import (MODELS, TrayPairScan, close_confirmation, competing_size_error, fit_near, focus,
                         place, tray_slot_scores)
 from .vision import decode
 
@@ -29,6 +29,8 @@ class MixedBoltBore:
     scan: TrayPairScan | None = None
     angle: int = 0
     observed: SourcePose | None = None
+    possible_swap: bool = False
+    confirmed_bore: SourcePose | None = None
 
 
 def requested_bore(instruction):
@@ -64,6 +66,24 @@ def parked_confirmed(source, model, masks, fixture):
             and competing_size_error(model.size, masks, fixture, source, .047, .039) >= source.error + .40)
 
 
+def opposing_size_evidence(tray, bore, seat, fixture, masks):
+    if (seat.size != 30 or tray.center[1] + .075 >= bore.center[1]
+            or bolt_fit_view_count(tray, MODELS[16], masks) > 1
+            or bolt_fit_view_count(bore, seat, masks) > 1):
+        return False
+
+    def supported_at(model, point):
+        alternate = fit_near(model, masks, fixture, point, .080)
+        return (alternate is not None and alternate.error < 4.15
+                and np.linalg.norm(alternate.center[:2] - point[:2]) < .055
+                and bolt_fit_view_count(alternate, model, masks) >= 2)
+
+    # A partial silhouette can show that the putative M16 is bigger than
+    # M16. Two wrist views still have to resolve its requested M30 size.
+    return supported_at(MODELS[16], bore.center) and any(
+        supported_at(model, tray.center) for model in (seat, MODELS[24]))
+
+
 def begin(q, obs, seat, motion):
     fixture, views = observed_scene(obs)
     if fixture is None or not tray_match(fixture, views, .52) or seat_evidence(seat, fixture, views) < .60:
@@ -92,7 +112,8 @@ def begin(q, obs, seat, motion):
         return True, moves, state if moves else None
     moves = focus(q, tray.center)
     scan = TrayPairScan(fixture, (16, seat.size), bore.center, expected=tray.center)
-    return True, moves, replace(state, phase="tray_scan", scan=scan) if moves else None
+    swap = opposing_size_evidence(tray, bore, seat, fixture, masks)
+    return True, moves, replace(state, phase="tray_scan", scan=scan, possible_swap=swap) if moves else None
 
 
 def park(q):
@@ -106,7 +127,13 @@ def park(q):
 
 def wrist_bore(obs, state):
     source = locate_surveyed_bolt(obs, state.fixture, state.seat, state.bore)
-    if (source is None or source.error >= 3.85 or not separated(source.center, state.tray)
+    if (state.confirmed_bore is not None and (source is None or source.error >= 3.85
+                                            or not agrees_with_confirmed_bore(source, state))):
+        scan = TrayPairScan(state.fixture, (16, state.seat.size), state.tray, expected=state.bore)
+        confirmed, observed, _ = close_confirmation(obs, state.seat.size, scan)
+        source = confirmed or observed
+    if (source is None or not agrees_with_confirmed_bore(source, state)
+            or source.error >= 3.85 or not separated(source.center, state.tray)
             or arm.fixture_clearance(state.fixture, source.center[:2]) < .065):
         return None
     alternatives = [locate_surveyed_bolt(obs, state.fixture, model, source.center)
@@ -123,23 +150,68 @@ def survey_bore(q, state):
     return (moves, state) if moves else ([], None)
 
 
+def agreeing_views(current, previous, camera, earlier_camera, *, signed):
+    if current is None or previous is None or earlier_camera is None:
+        return False
+    heading = current.rotation[:, 0] @ previous.rotation[:, 0]
+    return (np.linalg.norm(current.center[:2] - previous.center[:2]) < .014
+            and (heading if signed else abs(heading)) > .94
+            and np.linalg.norm(camera - earlier_camera) >= .055)
+
+
+def agrees_with_confirmed_bore(source, state):
+    prior = state.confirmed_bore
+    return (prior is None or (np.linalg.norm(source.center[:2] - prior.center[:2]) < .030
+                              and source.rotation[:, 0] @ prior.rotation[:, 0] > .94))
+
+
+def try_swapped_tray(obs, state):
+    if not state.possible_swap:
+        return None
+    confirmed, observed, viewpoint = close_confirmation(obs, state.seat.size, state.scan)
+    source = confirmed or observed
+    if not state.scan.oblique:
+        return source
+    if not agreeing_views(source, state.observed, viewpoint, state.scan.viewpoint, signed=True):
+        return None
+    return min((source, state.observed), key=lambda pose: pose.error)
+
+
+def retry_tray_scan(q, state, observed, viewpoint):
+    moves = focus(q, state.tray, oblique=True)
+    scan = replace(state.scan, observation=observed, viewpoint=viewpoint, oblique=True)
+    return (moves, replace(state, scan=scan)) if moves else ([], None)
+
+
 def finish(policy, obs, state):
     q = policy.commanded
     if obs["step"] >= 800:
         return [], None
-    if state.phase == "tray_scan":
+    if state.phase in ("tray_scan", "swapped_tray_scan"):
         source, observed, viewpoint = close_confirmation(obs, 16, state.scan)
-        if source is None:
-            if state.scan.oblique:
+        if state.phase == "swapped_tray_scan":
+            source = source or observed
+            if not state.scan.oblique:
+                return retry_tray_scan(q, replace(state, observed=source), observed, viewpoint) if source else ([], None)
+            if not agreeing_views(source, state.observed, viewpoint, state.scan.viewpoint, signed=False):
                 return [], None
-            moves = focus(q, state.tray, oblique=True)
-            scan = replace(state.scan, observation=observed, viewpoint=viewpoint, oblique=True)
-            return (moves, replace(state, scan=scan)) if moves else ([], None)
+            source = min((source, state.observed), key=lambda pose: pose.error)
+        elif source is None:
+            swapped = try_swapped_tray(obs, state)
+            if not state.scan.oblique:
+                return retry_tray_scan(q, replace(state, observed=swapped), observed, viewpoint)
+            if swapped is None:
+                return [], None
+            moves = focus(q, state.bore)
+            scan = TrayPairScan(state.fixture, state.scan.order, swapped.center, expected=state.bore)
+            updated = replace(state, tray=state.bore, bore=swapped.center, scan=scan, observed=None,
+                              phase="swapped_tray_scan", confirmed_bore=swapped)
+            return (moves, updated) if moves else ([], None)
         restore = park(q)
         if not restore:
             return [], None
         moves = place(arm.HOME, state.fixture, 16, source, arm.TRAY, policy.motion)
-        return (restore + moves, replace(state, tray=source.center, phase="tray_placed")) if moves else ([], None)
+        return (restore + moves, replace(state, tray=source.center, phase="tray_placed", observed=None)) if moves else ([], None)
     _, views = observed_scene(obs)
     if state.phase == "tray_placed":
         tray_views = [(camera, decode(state.background[name]), current)
@@ -148,7 +220,8 @@ def finish(policy, obs, state):
             return [], None
         masks = source_masks(views)
         source = fit_source(state.seat, masks, state.fixture, (state.tray,))
-        if source is not None and np.linalg.norm(source.center[:2] - state.bore[:2]) < .075:
+        if (source is not None and agrees_with_confirmed_bore(source, state)
+                and np.linalg.norm(source.center[:2] - state.bore[:2]) < .075):
             if parked_confirmed(source, state.seat, masks, state.fixture) and source.error < 2.9:
                 return policy.matching_moves(q, state.fixture, [(state.seat, source)]), None
             state = replace(state, bore=source.center)
@@ -159,7 +232,7 @@ def finish(policy, obs, state):
         old = state.observed
         agreed = (old is not None and np.linalg.norm(source.center[:2] - old.center[:2]) < .014
                   and source.rotation[:, 0] @ old.rotation[:, 0] > .94)
-        if fixed or agreed:
+        if fixed or agreed or state.confirmed_bore is not None:
             restore = park(q)
             return (restore + policy.matching_moves(arm.HOME, state.fixture, [(state.seat, source)]), None) if restore else ([], None)
     if state.angle < 2:
