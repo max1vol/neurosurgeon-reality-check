@@ -113,15 +113,36 @@ def locate_staged_part(obs, model, expected):
     return fit_part(model.kind, source_masks(views), fixture, staged=expected, geometry=model.geometry)
 
 
-def locate_surveyed_bolt(obs, fixture, model, expected):
+def surveyed_bolt_view(obs):
     camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
     frame = decode(obs["images"]["wrist"])
     # Dark shadows near the bolt can join its silhouette in a relative mask.
     steel = neutral_foreground(frame) & (np.mean(frame, axis=2) > 118)
-    views = [(camera, silhouettes(steel))]
-    source = fit_part("bolt", views, fixture, staged=(expected[:2], None),
-                      survey_camera=camera, geometry=model.geometry)
+    return camera, silhouettes(steel)
+
+
+def locate_surveyed_bolt(obs, fixture, model, expected):
+    view = surveyed_bolt_view(obs)
+    source = fit_part("bolt", [view], fixture, staged=(expected[:2], None),
+                      survey_camera=view[0], geometry=model.geometry)
     return source if source is not None and np.linalg.norm(source.center[:2] - expected[:2]) <= .055 else None
+
+
+def opposite_bolt_fit(obs, fixture, model, source):
+    view = surveyed_bolt_view(obs)
+    axis = source.rotation[:, 0]
+    heading = np.rad2deg(np.arctan2(axis[1], axis[0]))
+    forward, reverse = [
+        fit_part("bolt", [view], fixture, staged=(source.center[:2], angle),
+                 survey_camera=view[0], geometry=model.geometry)
+        for angle in (heading, heading + 180.)
+    ]
+    if (forward is not None and reverse is not None and reverse.error < 3.6
+            and reverse.error + .70 < forward.error
+            and np.linalg.norm(reverse.center[:2] - source.center[:2]) < .040
+            and axis @ reverse.rotation[:, 0] < -.85):
+        return reverse
+    return None
 
 
 def locate_surveyed_nut(obs, fixture, model, expected, *, coarse=False):

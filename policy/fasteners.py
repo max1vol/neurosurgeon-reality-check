@@ -12,7 +12,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, locate_matching_seats,
-                          locate_staged_part, locate_surveyed_bolt, locate_surveyed_nut)
+                          locate_staged_part, locate_surveyed_bolt, locate_surveyed_nut, opposite_bolt_fit)
 from .held_nut import HeldNutModel
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
@@ -845,6 +845,13 @@ class FastenerPolicy(Policy):
             if source.mode == "survey_only":
                 continue
             q = moves[-1].q if moves else start
+            if (moves and items[index - 1][0].kind == "nut" and items[index - 1][0].size == 36
+                    and seat.kind == "bolt" and seat.size == 30 and source.error >= 2.12
+                    and abs(source.rotation[0, 0]) < .34):
+                scan = centered_survey(q, source.center, .27, ([.49, -.49], [.81, -.04]))
+                if scan:
+                    self.matching_polarity_scan = (fixture, seat, source, q)
+                    return moves + scan
             if seat.kind == "nut":
                 path = build_nut_path(q, fixture, source, self.motion["nut_to_fixture"], seat=seat.center)
             elif seat.kind == "washer":
@@ -869,6 +876,16 @@ class FastenerPolicy(Policy):
                 break
             moves.extend(path)
         return moves
+
+    def resume_matching_polarity_scan(self, obs):
+        fixture, seat, source, start = self.matching_polarity_scan
+        self.matching_polarity_scan = None
+        refined = opposite_bolt_fit(obs, fixture, seat, source)
+        if refined is not None:
+            source = refined
+        # Retrace the checked path to the pose that preceded the wrist survey.
+        park = Waypoint(start, 1., 5, .21)
+        return [park] + self.matching_moves(start, fixture, [(seat, source)])
 
     def resume_bore_stage(self, obs):
         stage = self.bore_stage
@@ -1092,6 +1109,7 @@ class FastenerPolicy(Policy):
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
+            or self.matching_polarity_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None
         )
 
@@ -1114,6 +1132,7 @@ class FastenerPolicy(Policy):
         self.bolt_retry = None
         self.matching_survey = None
         self.matching_source_scan = None
+        self.matching_polarity_scan = None
         self.washer_retry_pending = False
         self.washer_scan = None
         self.tray_backgrounds = None
@@ -1153,6 +1172,9 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves) and self.matching_source_scan is not None:
             self.moves = self.resume_matching_source_scan(obs)
+            self.index = 0
+        if self.index >= len(self.moves) and self.matching_polarity_scan is not None:
+            self.moves = self.resume_matching_polarity_scan(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.matching_survey is not None:
             self.moves = self.resume_matching_survey(obs)
@@ -1240,6 +1262,7 @@ class FastenerPolicy(Policy):
             self.bolt_retry = None
             self.matching_survey = None
             self.matching_source_scan = None
+            self.matching_polarity_scan = None
             self.washer_retry_pending = False
             self.washer_scan = None
             self.tray_backgrounds = None
