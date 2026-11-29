@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 from math import pi
 import re
 
+import cv2
 import numpy as np
 
 from . import fasteners as arm
@@ -11,7 +12,8 @@ from .goal_vision import (SeatModel, bolt_fit_view_count, coarse_bolt_source, lo
                           observed_scene, seat_evidence, source_masks)
 from .tray_pair import (MODELS, TrayPairScan, close_confirmation, competing_size_error, fit_near, focus,
                         place, tray_slot_scores)
-from .vision import decode
+from .tray_nut import tray_goal_masks
+from .vision import decode, fixture_transform
 
 TRAY_CLAUSE = re.compile(r"(?:put|place|move|set|lay) (?:the )?m(16|24|30) bolt (?:flat )?(?:in|into|inside) (?:the )?tray")
 BORE_CLAUSE = re.compile(r"(?:put|place|move|set|seat|insert) (?:the )?m(16|24|30) bolt (?:in|into) "
@@ -49,11 +51,50 @@ def requested_bolts(instruction):
     return tray_size, model
 
 
-def tray_match(fixture, views, size, minimum):
+def tray_match(fixture, views, size, minimum, *, parked=False):
     # The centered M30 extends beyond the visual crop used for short bolts.
     scores = tray_slot_scores(fixture, views, arm.TRAY, half_extent=.067 if size == 30 else .045)
     competing = max(score for other, score in scores.items() if other != size)
-    return scores[size] >= minimum and scores[size] - competing >= .085
+    if scores[size] >= minimum and scores[size] - competing >= .085:
+        return True
+    return (parked and size == 30 and scores[size] >= .60 and scores[size] > competing
+            and parked_m30_length(fixture, views))
+
+
+def parked_m30_length(fixture, views):
+    if len(views) != 3:
+        return False
+    center = fixture_transform(np.r_[arm.TRAY, arm.TABLE], fixture)
+    yaw = fixture[2]
+    tray_axes = np.array([[-np.sin(yaw), np.cos(yaw)], [np.cos(yaw), np.sin(yaw)]])
+    height = arm.TABLE + .004 + MODELS[30].geometry.heights["flat_bolt"]
+    lengths, midpoints = [], []
+    # The calibrated wrist and right camera both see the tray from above.
+    masks = tray_goal_masks(fixture, (views[0], views[2]), arm.TRAY, half_extent=.067)
+    for camera, observed, _ in masks:
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(observed.astype(np.uint8))
+        if count < 2:
+            return False
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        largest = int(np.argmax(areas))
+        if areas[largest] < 54 or areas[largest] < .90 * areas.sum():
+            return False
+        rows, cols = np.nonzero(labels == largest + 1)
+        points = camera.on_plane(np.column_stack((cols, rows)), height)[:, :2]
+        local = (points - center[:2]) @ tray_axes.T
+        low, high = np.quantile(local, (.015, .985), axis=0)
+        length, width = high - low
+        midpoint = (high + low) / 2
+        _, axes = np.linalg.eigh(np.cov(local.T))
+        # An M24 is 85 mm long. Both projections need substantial extra length.
+        if (not .103 <= length <= .150 or not .024 <= width <= .060
+                or length < 1.9 * width or abs(axes[0, -1]) < .965
+                or np.max(np.abs(midpoint)) > .025):
+            return False
+        lengths.append(length)
+        midpoints.append(midpoint)
+    return (abs(lengths[0] - lengths[1]) <= .030
+            and np.linalg.norm(midpoints[0] - midpoints[1]) <= .025)
 
 
 def matching_bore_goal(fixture, views, seat, strict):
@@ -233,7 +274,7 @@ def finish(policy, obs, state):
     if state.phase == "tray_placed":
         tray_views = [(camera, decode(state.background[name]), current)
                       for name, (camera, current, _) in zip(("wrist", "left", "right"), views)]
-        if not tray_match(state.fixture, tray_views, state.tray_size, .38):
+        if not tray_match(state.fixture, tray_views, state.tray_size, .38, parked=True):
             return [], None
         masks = source_masks(views)
         source = fit_source(state.seat, masks, state.fixture, (state.tray,))
