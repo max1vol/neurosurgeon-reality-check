@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from .arm import TABLE, z_rotation
-from .fixture_vision import PartGeometry, SourcePose, fit_part, left_camera, prism, ring, silhouettes
+from .fixture_vision import DIRECTIONS, PartGeometry, SourcePose, fit_part, left_camera, prism, ring, silhouettes
 from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform, neutral_foreground, wrist_camera
 
 
@@ -84,6 +84,35 @@ def observed_scene(obs):
 
 def source_masks(views):
     return [(camera, silhouettes(changed_pixels(current, goal, 0))) for camera, current, goal in views]
+
+
+def bolt_fit_view_count(source, model, masks):
+    vertices = model.geometry.vertices @ source.rotation.T + source.center
+    votes = 0
+    for camera, shapes in masks:
+        pixels = camera.project(vertices)
+        support = (pixels @ DIRECTIONS.T).max(axis=0)
+        center = (pixels.min(axis=0) + pixels.max(axis=0)) * .5
+        votes += any(np.linalg.norm(shape.center - center) < 13.
+                     and np.mean(np.abs(shape.support - support)) < 4.2 for shape in shapes)
+    return votes
+
+
+def separated_bolt_size_conflict(obs, fixture, items):
+    (small, first), (medium, second) = items
+    # The opposing camera yaws below are for a far first site and a near second site.
+    if (first.center[1] + .075 > second.center[1]
+            or first.mode != "flat_bolt" or second.mode != "flat_bolt" or second.error < 2.8
+            or np.linalg.norm(first.center[:2] - second.center[:2]) < .090):
+        return False
+    _, views = observed_scene(obs)
+    masks = source_masks(views)
+    if not masks or bolt_fit_view_count(second, medium, masks) != 1:
+        return False
+    alternate = fit_part("bolt", masks, fixture, geometry=small.geometry, exclude=(first.center,))
+    return (alternate is not None and alternate.error < 3.4
+            and np.linalg.norm(alternate.center[:2] - second.center[:2]) < .040
+            and bolt_fit_view_count(alternate, small, masks) >= 2)
 
 
 def clear_nut_setdowns(obs, centers):

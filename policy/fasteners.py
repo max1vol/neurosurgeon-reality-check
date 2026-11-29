@@ -14,7 +14,7 @@ from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotatio
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, coarse_bolt_source,
                           locate_matching_seats, locate_staged_part, locate_surveyed_bolt,
-                          locate_surveyed_nut, observed_scene, opposite_bolt_fit, source_masks)
+                          locate_surveyed_nut, observed_scene, opposite_bolt_fit, separated_bolt_size_conflict, source_masks)
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
@@ -62,6 +62,22 @@ class BoreStage:
     expected: tuple[np.ndarray, float]
     remaining: list[tuple[SeatModel, SourcePose]]
     over_washer: bool = False
+
+
+@dataclass(frozen=True)
+class BoltSizeScan:
+    fixture: np.ndarray
+    items: list[tuple[SeatModel, SourcePose]]
+    view: int = 0
+    confirmed: tuple[SourcePose, ...] = ()
+
+    @property
+    def index(self):
+        return self.view // 2
+
+    @property
+    def yaw(self):
+        return (-60, -80, 60, 40)[self.view] * pi / 180
 
 
 @dataclass(frozen=True)
@@ -992,6 +1008,10 @@ class FastenerPolicy(Policy):
                 and not (items[1][0].size == 24 and items[1][1].mode == "survey_only")):
             if (items[0][0].size == 16 and items[1][0].size == 24
                     and not re.search(r"\b(?:first|then|before|after)\b", obs["instruction"], re.IGNORECASE)):
+                if (not re.search(r"\blast\b", obs["instruction"], re.IGNORECASE)
+                        and separated_bolt_size_conflict(obs, fixture, items)
+                        and all(fixture_clearance(fixture, source.center[:2]) >= .065 for _, source in items)):
+                    return self.scan_bolt_sizes(BoltSizeScan(fixture, items))
                 raw_medium = locate_staged_part(obs, items[1][0], None)
                 small_center = items[0][1].center
                 if (raw_medium is not None and raw_medium.error < 3.0
@@ -1023,6 +1043,44 @@ class FastenerPolicy(Policy):
                 self.matching_survey = (fixture, items[1], False)
             return moves
         return self.matching_moves(self.commanded, fixture, items, solo_washer=len(items) == 1)
+
+    def scan_bolt_sizes(self, state):
+        _, source = state.items[state.index]
+        moves = centered_survey(self.commanded, source.center, .27,
+                                ([.49, -.52], [.81, -.04]), yaw=state.yaw)
+        if moves:
+            self.matching_size_scan = state
+        return moves
+
+    def resume_bolt_size_scan(self, obs):
+        state = self.matching_size_scan
+        self.matching_size_scan = None
+        wrong_size, old_source = state.items[state.index]
+        correct_size, _ = state.items[1 - state.index]
+        correct = locate_surveyed_bolt(obs, state.fixture, correct_size, old_source.center)
+        wrong = locate_surveyed_bolt(obs, state.fixture, wrong_size, old_source.center)
+        if (correct is None or correct.error >= 3.85
+                or fixture_clearance(state.fixture, correct.center[:2]) < .065
+                or (wrong is not None and correct.error + .60 >= wrong.error)):
+            return []
+        confirmed = state.confirmed + (correct,)
+        if state.view % 2:
+            previous = state.confirmed[-1]
+            if (np.linalg.norm(previous.center[:2] - correct.center[:2]) >= .018
+                    or previous.rotation[:, 0] @ correct.rotation[:, 0] < .94):
+                return []
+            confirmed = state.confirmed[:-1] + (min((previous, correct), key=lambda pose: pose.error),)
+        if state.view < 3:
+            return self.scan_bolt_sizes(replace(state, view=state.view + 1, confirmed=confirmed))
+        if np.linalg.norm(confirmed[0].center[:2] - confirmed[1].center[:2]) < .090:
+            return []
+        items = [(seat, source) for (seat, _), source in zip(state.items, reversed(confirmed))]
+        park = PathBuilder(self.commanded)
+        try:
+            park.target(HOME, 1., 5, .21)
+        except ValueError:
+            return []
+        return park.moves + self.matching_moves(HOME, state.fixture, items)
 
     def resume_matching_source_scan(self, obs):
         fixture, items, index, view = self.matching_source_scan
@@ -1444,6 +1502,7 @@ class FastenerPolicy(Policy):
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
+            or self.matching_size_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
             or self.tray_nut_search is not None or self.standing_tray_scan is not None
         )
@@ -1469,6 +1528,7 @@ class FastenerPolicy(Policy):
         self.matching_source_scan = None
         self.matching_polarity_scan = None
         self.matching_pair_scan = None
+        self.matching_size_scan = None
         self.washer_retry_pending = False
         self.washer_scan = None
         self.mixed_bore = None
@@ -1523,6 +1583,9 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves) and self.matching_polarity_scan is not None:
             self.moves = self.resume_matching_polarity_scan(obs)
+            self.index = 0
+        if self.index >= len(self.moves) and self.matching_size_scan is not None:
+            self.moves = self.resume_bolt_size_scan(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.matching_pair_scan is not None:
             self.moves = self.resume_matching_pair_scan(obs)
@@ -1628,6 +1691,7 @@ class FastenerPolicy(Policy):
             self.matching_source_scan = None
             self.matching_polarity_scan = None
             self.matching_pair_scan = None
+            self.matching_size_scan = None
             self.washer_retry_pending = False
             self.washer_scan = None
             self.mixed_bore = None
