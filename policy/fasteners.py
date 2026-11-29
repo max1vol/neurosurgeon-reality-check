@@ -1331,7 +1331,7 @@ class FastenerPolicy(Policy):
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
-            or self.tray_nut_search is not None
+            or self.tray_nut_search is not None or self.standing_tray_scan is not None
         )
 
     def start(self, obs):
@@ -1360,7 +1360,13 @@ class FastenerPolicy(Policy):
         self.mixed_bore = None
         self.tray_nut_search = None
         self.tray_backgrounds = None
+        self.standing_tray_scan = None
         if obs["step"] != 0:
+            return
+        from .head_down_tray import begin, specified_size
+        standing_size = specified_size(obs["instruction"])
+        if standing_size is not None:
+            self.moves, self.standing_tray_scan = begin(self.commanded, obs, standing_size)
             return
         self.moves = self.plan(obs)
         if self.moves:
@@ -1388,6 +1394,10 @@ class FastenerPolicy(Policy):
             delta = step_towards(self.commanded, self.recovery_target, .08)
             self.commanded += delta
             return action(delta, self.gripper)
+        if self.index >= len(self.moves) and self.standing_tray_scan is not None:
+            from .head_down_tray import finish
+            self.moves, self.standing_tray_scan = finish(self.commanded, obs, self.standing_tray_scan, self.motion)
+            self.index = 0
         if self.index >= len(self.moves) and self.nut_stage is not None:
             self.moves = self.resume_nut_stage(obs)
             self.index = 0
@@ -1509,6 +1519,7 @@ class FastenerPolicy(Policy):
             self.mixed_bore = None
             self.tray_nut_search = None
             self.tray_backgrounds = None
+            self.standing_tray_scan = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
