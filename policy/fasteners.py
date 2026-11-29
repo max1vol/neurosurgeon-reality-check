@@ -134,6 +134,7 @@ class Waypoint:
     washer_lift_fixture: np.ndarray | None = None
     late_retry_pickup: BoltPickup | None = None
     verify_late_retry: bool = False
+    m16_centering_limit: float = 0.
 
 
 def action(delta, gripper):
@@ -640,6 +641,12 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                     if any(pickup_crosses_fixture(start, move.q, move.gripper, fixture, check_home=True)
                            for start, move in zip(starts, before_descent)):
                         continue
+                if (check_pickup and not retry and not over_washer and not terminal_yaw
+                        and tuple(seat) == SMALL_BORE and shaft_length == .050):
+                    index = next(i for i, move in enumerate(path.moves) if move.gripper == .58)
+                    # Use a narrower optical residual envelope after regrasping a staged bolt.
+                    maximum_offset = .0015 if staged else .005
+                    path.moves[index] = replace(path.moves[index], m16_centering_limit=maximum_offset)
                 if check_pickup or late_retry or verify_late_retry:
                     index = path.lift_start
                     pickup = BoltPickup(fixture, source, path.lift_end - index, staged)
@@ -1875,10 +1882,27 @@ class FastenerPolicy(Policy):
         builder.target(HOME, 1., 5, .20)
         return builder.moves + stage.remaining
 
+    def center_held_m16(self, obs, target):
+        if (obs["task_id"] != "bolt_and_nut_to_fixture" or not .132 < obs["proprio"]["gripper"] < .156
+                or np.max(np.abs(self.commanded - obs["proprio"]["joint_pos"])) >= .020):
+            return []
+        from .held_bolt import held_m16_centering
+        displacement = held_m16_centering(obs, target.m16_centering_limit)
+        if displacement is None:
+            return []
+        palm, tool = frames(target.q)[4:]
+        builder = PathBuilder(self.commanded)
+        try:
+            builder.line(palm + displacement, tool, 0., .065)
+            builder.target(builder.q, target.gripper, target.dwell, target.speed)
+        except ValueError:
+            return []
+        return builder.moves
+
     def needs_camera_refresh(self):
         if self.index < len(self.moves):
-            release = self.moves[self.index].nut_release
-            return release is not None
+            move = self.moves[self.index]
+            return move.nut_release is not None or bool(move.m16_centering_limit)
         return (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
@@ -2073,6 +2097,12 @@ class FastenerPolicy(Policy):
                 self.retry_empty_staged_pickup(pickup)
             elif (empty or wrong_end) and obs["step"] < 775:
                 self.retreat_after_missed_pickup(pickup, wrong_end)
+            target = self.moves[self.index]
+        if target.m16_centering_limit:
+            self.moves[self.index] = replace(target, m16_centering_limit=0.)
+            centered = self.center_held_m16(obs, target)
+            if centered:
+                self.moves[self.index:self.index + 1] = centered
             target = self.moves[self.index]
         if target.nut_release is not None and self.recover_edge_nut(obs, target.nut_release):
             target = self.moves[self.index]
