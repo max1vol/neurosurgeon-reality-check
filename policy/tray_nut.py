@@ -180,13 +180,12 @@ def identify_tray_nut(obs, requested_size, tray):
         fixed = nut_silhouette_errors(source, model, masks[1:])
         if fixed and fixed[0] < 2.2:
             return fixture, model, replace(source, mode="survey_edge"), True
-    if size == 30:
-        clipped = clipped_nut_source(model, masks[1:], views[-1])
-        if clipped is not None:
-            return fixture, model, clipped, True
-        aimed = one_fixed_m30(fixture, model, masks[1:])
-        if aimed is not None:
-            return fixture, model, aimed, True
+    clipped = clipped_nut_source(model, masks[1:], views[-1])
+    if clipped is not None:
+        return fixture, model, clipped, True
+    aimed = one_fixed_nut(fixture, model, masks[1:])
+    if aimed is not None:
+        return fixture, model, aimed, True
     return None
 
 
@@ -407,7 +406,7 @@ def clipped_nut_source(model, masks, right_view):
     return ClippedNutSource(source.center, source.rotation, source.mode, source.error, views)
 
 
-def one_fixed_m30(fixture, model, masks):
+def one_fixed_nut(fixture, model, masks):
     # The left silhouette can aim a survey when the right projection is mostly below the image.
     if [len(shapes) for _, shapes in masks] != [1, 0]:
         return None
