@@ -547,7 +547,23 @@ class FastenerPolicy(Policy):
 
     def matching_seat_moves(self, obs):
         fixture, items = locate_matching_seats(obs)
+        if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
+                and items[1][1].error >= 2.8):
+            # Once the first bolt leaves the pickup area, its silhouette
+            # cannot be reused by the fit for the second bolt.
+            moves = self.matching_moves(self.commanded, fixture, items[:1])
+            if moves:
+                self.matching_survey = (fixture, items[1])
+            return moves
         return self.matching_moves(self.commanded, fixture, items)
+
+    def resume_matching_survey(self, obs):
+        fixture, (seat, source) = self.matching_survey
+        self.matching_survey = None
+        refreshed = locate_staged_part(obs, seat, None)
+        if refreshed is not None and refreshed.error < source.error:
+            source = refreshed
+        return self.matching_moves(self.commanded, fixture, [(seat, source)])
 
     def matching_moves(self, start, fixture, items):
         moves = []
@@ -642,6 +658,7 @@ class FastenerPolicy(Policy):
         return self.index >= len(self.moves) and (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
+            or self.matching_survey is not None
         )
 
     def start(self, obs):
@@ -660,6 +677,7 @@ class FastenerPolicy(Policy):
         self.nut_stage = None
         self.bore_stage = None
         self.washer_retry_pending = False
+        self.matching_survey = None
         if obs["step"] != 0:
             return
         self.moves = self.plan(obs)
@@ -691,6 +709,9 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves) and self.bore_stage is not None:
             self.moves = self.resume_bore_stage(obs)
+            self.index = 0
+        if self.index >= len(self.moves) and self.matching_survey is not None:
+            self.moves = self.resume_matching_survey(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.fixture_scan is not None:
             images, fixture, sources, staged = self.fixture_scan
@@ -756,6 +777,7 @@ class FastenerPolicy(Policy):
             self.nut_stage = None
             self.bore_stage = None
             self.washer_retry_pending = False
+            self.matching_survey = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
