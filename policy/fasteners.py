@@ -632,7 +632,8 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
     return []
 
 
-def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29), (.548, -.26), (.565, -.35))):
+def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29), (.548, -.26), (.565, -.35)),
+                  verify_fixture=None):
     axis = source.rotation[:, 0]
     initial = frames(q)[5]
     closing = np.cross(axis, UP)
@@ -666,6 +667,10 @@ def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29)
                              .50, .20)
         except ValueError:
             continue
+        if verify_fixture is not None:
+            index = first.lift_start
+            pickup = BoltPickup(verify_fixture, source, first.lift_end - index, True)
+            first.moves[index] = replace(first.moves[index], late_retry_pickup=pickup, verify_late_retry=True)
         heading = np.degrees(atan2(flat_axis[1], flat_axis[0]))
         return first.moves, (flat_center[:2], heading)
     return [], None
@@ -1412,15 +1417,21 @@ class FastenerPolicy(Policy):
             return []
         path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion, check_pickup=True)
         if not path:
-            path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion)
-            if path:
-                centers = ((.488, -.300), (.525, -.351), (.495, -.352))
-                # Keep the full setdown footprint at least 60 mm from the fixture.
-                centers = [center for center in centers if fixture_clearance(fixture, center) >= .110]
-                alternate = alternate_bolt_setdowns(observed, self.staged_bolt, centers)
-                if alternate is not None:
-                    path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion, spots=alternate)
+            path, self.staged_bolt = self.stage_fixture_bolt(q, fixture, bolt, observed)
         return path
+
+    def stage_fixture_bolt(self, q, fixture, bolt, observed, *, verify=False):
+        verify_fixture = fixture if verify else None
+        path, expected = lay_bolt_flat(q, bolt, self.motion, verify_fixture=verify_fixture)
+        if not path:
+            return path, expected
+        centers = ((.488, -.300), (.525, -.351), (.495, -.352))
+        # Keep the full setdown footprint at least 60 mm from the fixture.
+        centers = [center for center in centers if fixture_clearance(fixture, center) >= .110]
+        alternate = alternate_bolt_setdowns(observed, expected, centers)
+        if alternate is not None:
+            return lay_bolt_flat(q, bolt, self.motion, spots=alternate, verify_fixture=verify_fixture)
+        return path, expected
 
     def retry_empty_staged_pickup(self, pickup):
         # Lift clear before trying the alternate grasp from the localized staging area.
@@ -1476,8 +1487,44 @@ class FastenerPolicy(Policy):
             return []
         eligible = (obs["task_id"] == "bolt_and_nut_to_fixture" and bolt.mode == "flat_bolt"
                     and bolt.center[1] < -.43)
-        return build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True,
+        path = build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True,
                                late_retry=eligible)
+        if (path or not eligible or retry.parked_images is None or not retry.opposite_end
+                or obs["step"] >= 800 or pickup.source.mode != "flat_bolt"
+                or pickup.source.center[1] >= -.43 or bolt.error >= 2.0):
+            return path
+        from .late_empty_retry import checked_leg
+        aim = np.r_[center, TABLE + .010]
+        survey = centered_survey(self.commanded, aim, .255, ([.52, -.50], [.83, -.12]), yaw=.62)
+        if not survey or not checked_leg(self.commanded, survey[0], pickup.fixture):
+            return []
+        self.unreachable_bolt_scan = (retry, bolt)
+        return survey
+
+    def resume_unreachable_bolt_scan(self, obs):
+        from .late_empty_retry import checked_leg, confirmed_oblique_source, estimated_ticks_to_release
+
+        retry, stock = self.unreachable_bolt_scan
+        self.unreachable_bolt_scan = None
+        pickup = retry.pickup
+        fixture = pickup.fixture
+        source = confirmed_oblique_source(obs, pickup.source, stock, fixture)
+        if source is None:
+            return []
+        path = build_bore_path(self.commanded, fixture, source, self.motion, staged=True,
+                               retry=True, verify_late_retry=True)
+        expected = None
+        if path:
+            estimate = estimated_ticks_to_release(self.commanded, path)
+            if estimate is None or obs["step"] + estimate + 32 >= 1200:
+                return []
+        elif obs["step"] < 680:
+            parked = dict(obs, images=retry.parked_images)
+            path, expected = self.stage_fixture_bolt(self.commanded, fixture, source, parked, verify=True)
+        if not path or not checked_leg(self.commanded, path[0], fixture):
+            return []
+        self.staged_bolt = expected
+        return path
 
     def late_retry_lift(self, pickup):
         moves = []
@@ -1625,7 +1672,7 @@ class FastenerPolicy(Policy):
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.late_retry_survey is not None
-            or self.matching_survey is not None or self.matching_source_scan is not None
+            or self.unreachable_bolt_scan is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
             or self.matching_size_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
@@ -1651,6 +1698,7 @@ class FastenerPolicy(Policy):
         self.bore_stage = None
         self.bolt_retry = None
         self.late_retry_survey = None
+        self.unreachable_bolt_scan = None
         self.matching_survey = None
         self.matching_source_scan = None
         self.matching_polarity_scan = None
@@ -1759,6 +1807,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.washer_retry_pending:
             self.moves = self.retry_washer(obs) or self.retry_block_washer(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.unreachable_bolt_scan is not None:
+            self.moves = self.resume_unreachable_bolt_scan(obs)
+            self.index = 0
         if self.index >= len(self.moves) and self.late_retry_survey is not None:
             self.moves = self.finish_late_empty_retry(obs)
             self.index = 0
@@ -1778,6 +1829,7 @@ class FastenerPolicy(Policy):
             aperture = obs["proprio"]["gripper"]
             if target.verify_late_retry:
                 if not .105 < aperture < .185:
+                    self.staged_bolt = None
                     lift = self.late_retry_lift(target.late_retry_pickup)
                     release = Waypoint(self.commanded.copy(), .49, 12, .16)
                     self.moves[self.index:] = [release] + lift
@@ -1839,6 +1891,7 @@ class FastenerPolicy(Policy):
             self.bore_stage = None
             self.bolt_retry = None
             self.late_retry_survey = None
+            self.unreachable_bolt_scan = None
             self.matching_survey = None
             self.matching_source_scan = None
             self.matching_polarity_scan = None

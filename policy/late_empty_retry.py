@@ -8,7 +8,7 @@ from .goal_vision import M16_BORE_MODEL, SEATS
 from .vision import decode, neutral_foreground, wrist_camera
 
 
-def confirmed_late_source(obs, source, fixture):
+def wrist_source_fits(obs, center, fixture):
     frame = decode(obs["images"]["wrist"])
     camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
     reflectance = neutral_foreground(frame)
@@ -18,8 +18,26 @@ def confirmed_late_source(obs, source, fixture):
     for threshold in (118, 95, 82):
         view = [(camera, silhouettes(reflectance & (luminance > threshold)))]
         views.append(view)
-        fits.append(fit_part("bolt", view, fixture, (source.center[:2], None),
-                             camera, M16_BORE_MODEL.geometry))
+        fits.append(fit_part("bolt", view, fixture, (center, None), camera, M16_BORE_MODEL.geometry))
+    return camera, views, fits
+
+
+def confirmed_oblique_source(obs, prior, stock, fixture):
+    _, _, fits = wrist_source_fits(obs, prior.center[:2], fixture)
+    selected, *alternatives = fits
+    if (selected is None or selected.error >= 2.45
+            or np.linalg.norm(selected.center[:2] - stock.center[:2]) >= .012
+            or selected.rotation[:, 0] @ stock.rotation[:, 0] <= .98
+            or arm.fixture_clearance(fixture, selected.center[:2]) <= .070):
+        return None
+    if any(fit is not None and fit.rotation[:, 0] @ selected.rotation[:, 0] <= .92
+           and fit.error <= selected.error + .60 for fit in alternatives):
+        return None
+    return selected
+
+
+def confirmed_late_source(obs, source, fixture):
+    camera, views, fits = wrist_source_fits(obs, source.center[:2], fixture)
     if any(fit is None or fit.error >= 2.9 for fit in fits):
         return None
     selected, *others = fits
