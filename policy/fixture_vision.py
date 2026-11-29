@@ -47,6 +47,12 @@ class Silhouette:
     radius: float
 
 
+@dataclass(frozen=True)
+class PartGeometry:
+    vertices: np.ndarray
+    heights: dict[str, float]
+
+
 def left_camera(focal, fixture, goal):
     axes = axes_to_rotation(LEFT_AXES)
 
@@ -87,7 +93,7 @@ def silhouettes(mask):
     return shapes
 
 
-def part_transform(mode, params, fixture):
+def part_transform(mode, params, fixture, height=None):
     x, y, angle = params
     if mode == "leaning_bolt":
         outward = z_rotation(fixture[2])[:, 0]
@@ -98,26 +104,36 @@ def part_transform(mode, params, fixture):
     yaw = z_rotation(angle)
     if mode == "flat_bolt":
         pitch = Rotation.from_rotvec([0., -.079, 0.]).as_matrix()
-        return np.array([x, y, TABLE + .010]), yaw @ pitch
+        return np.array([x, y, TABLE + (.010 if height is None else height)]), yaw @ pitch
     if mode == "edge_nut":
         roll = Rotation.from_rotvec([-pi / 2, 0., 0.]).as_matrix()
-        return np.array([x, y, TABLE + .023]), yaw @ roll @ z_rotation(pi / 6)
-    return np.array([x, y, TABLE + .013]), yaw
+        return np.array([x, y, TABLE + (.023 if height is None else height)]), yaw @ roll @ z_rotation(pi / 6)
+    return np.array([x, y, TABLE + (.013 if height is None else height)]), yaw
 
 
-def fit_part(kind, views, fixture, staged=None, survey_camera=None):
-    modes = ("flat_bolt", "leaning_bolt") if kind == "bolt" else ("flat_nut", "edge_nut")
+def fit_part(kind, views, fixture, staged=None, survey_camera=None, geometry=None, exclude=()):
+    if geometry is None:
+        geometry_heights = (
+            {"flat_bolt": .010, "leaning_bolt": .031} if kind == "bolt"
+            else {"flat_nut": .013, "edge_nut": .023}
+        )
+        vertices = BOLT if kind == "bolt" else NUT
+    else:
+        geometry_heights = geometry.heights
+        vertices = geometry.vertices
+    modes = tuple(geometry_heights)
     if staged is not None:
         modes = modes[:1]
-    vertices = BOLT if kind == "bolt" else NUT
     best = None
     for camera, shapes in views:
         for shape in shapes:
             for mode in modes:
-                height = {"flat_bolt": .010, "leaning_bolt": .031, "edge_nut": .023, "flat_nut": .013}[mode]
+                height = geometry_heights[mode]
                 center = camera.on_plane(shape.center[None, :], TABLE + height)[0]
                 x, y = center[:2]
                 if not (.40 < x < .96 and -.57 < y < .035):
+                    continue
+                if any(np.linalg.norm(center[:2] - other[:2]) < .047 for other in exclude):
                     continue
                 if staged is not None:
                     radius = .125 if kind == "bolt" else .057
@@ -125,11 +141,14 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
                         continue
                 local = (center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
                 near_wall = .116 < local[0] < .184 and abs(local[1]) < .127
+                if geometry is not None and -.125 < local[0] < .125 and abs(local[1]) < .115:
+                    continue
                 if mode == "leaning_bolt" and not near_wall:
                     continue
-                if kind == "nut" and x < .69:
+                if geometry is None and kind == "nut" and x < .69:
                     continue
-                if mode == "flat_bolt" and (x > .775 or (.122 < local[0] < .154 and abs(local[1]) < .103)):
+                if geometry is None and mode == "flat_bolt" and (
+                        x > .775 or (.122 < local[0] < .154 and abs(local[1]) < .103)):
                     continue
                 if mode == "leaning_bolt":
                     degree_guesses = (30,)
@@ -137,11 +156,13 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
                     degree_guesses = (0, 180) if staged is None else (staged[1],)
                 elif mode == "edge_nut":
                     degree_guesses = (-90, 0, 90, 180)
+                elif mode == "flat_washer":
+                    degree_guesses = (0,)
                 else:
                     degree_guesses = (0, 30)
                 for degrees in degree_guesses:
                     angle = np.deg2rad(degrees)
-                    position, rotation = part_transform(mode, [x, y, angle], fixture)
+                    position, rotation = part_transform(mode, [x, y, angle], fixture, height)
                     template = vertices @ rotation.T + position
                     pairs = [(camera, shape)]
                     for other, alternatives in views:
@@ -160,7 +181,7 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
                         continue
 
                     def residual(params):
-                        position, rotation = part_transform(mode, params, fixture)
+                        position, rotation = part_transform(mode, params, fixture, height)
                         points = vertices @ rotation.T + position
                         errors = [(cam.project(points) @ DIRECTIONS.T).max(axis=0) - s.support
                                   for cam, s in pairs]
@@ -178,7 +199,9 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None):
                         # flat nut. Require a clearer fit before rolling it.
                         rank += .55
                     if rank < 4.9 and (best is None or rank < best.error):
-                        c, r = part_transform(mode, fit.x, fixture)
+                        c, r = part_transform(mode, fit.x, fixture, height)
+                        if any(np.linalg.norm(c[:2] - other[:2]) < .039 for other in exclude):
+                            continue
                         if mode == "flat_nut":
                             # The measured silhouette is slightly biased
                             # toward the illuminated side of the raised nut.

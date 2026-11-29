@@ -8,6 +8,7 @@ from time import monotonic
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from policy.fasteners import FastenerPolicy
+from policy.release_model import ReleaseModel
 
 
 def run_episode(engine, policy, seed, cap):
@@ -55,9 +56,12 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, required=True)
     parser.add_argument("--cap", type=int, default=1200, choices=range(1, 1201), metavar="1..1200")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--release-model", type=Path, help="evaluate an alternative nut release checkpoint")
     args = parser.parse_args()
     policy = FastenerPolicy()
     policy.load()
+    if args.release_model is not None:
+        policy.release_model = ReleaseModel.load(args.release_model)
     engine = TabletopEnv("bolt_and_nut_to_fixture")
     results = []
     try:

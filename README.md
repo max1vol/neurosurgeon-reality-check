@@ -6,6 +6,8 @@ The fixture controller lays a nut flat with the closed gripper when it has room 
 
 For the tray, the controller adjusts bolt release tilt and height using the observed pose. It carries washers closer to the tray to shorten the descent while keeping clearance above the fixture.
 
+Matching-seat instructions also use the goal photos to identify the receiving hole or pocket. The policy then fits the corresponding public-kit part dimensions to the source images. This covers additional bolt and nut sizes and placing a washer over a hole. The controller leaves an unconfirmed target alone.
+
 The checkpoint contains motion priors fitted from the organizers’ real-arm demonstrations and a bolt-pose classifier trained on rendered public simulator scenes. The priors control lift clearance, transport speed, and grasp dwell. The policy is designed around the public tray and bolt-and-nut fixture instructions. Unknown instructions and unconfirmed targets result in holding position after a survey. It runs on CPU without a GPT, GR00T, or Modal credential.
 
 ## Fit the checkpoint
@@ -23,6 +25,26 @@ python scripts/train_bolt_pose.py ./weights
 ```
 
 Keep the fitted `motion.json` and `bolt_pose.json` in the weights snapshot. The policy can also run from the motion snapshot alone using the geometric pose estimate.
+
+### Train the nut release policy
+
+The release model learns which small position adjustment to make from the observed seat pose, wrist rotation and measured gripper opening. Generate the same public starts across all four actions, and keep a separate set for validation. The trainer penalizes trajectories that exceed a simulated safety limit.
+
+```sh
+for action in 0 1 2 3
+do
+  python scripts/train_release_policy.py collect --action "$action" \
+    --seeds $(seq 400 439) --output ".practice/release-train-$action.jsonl"
+  python scripts/train_release_policy.py collect --action "$action" \
+    --seeds $(seq 500 515) --output ".practice/release-validation-$action.jsonl"
+done
+python scripts/train_release_policy.py fit \
+  --train .practice/release-train-*.jsonl --validation .practice/release-validation-*.jsonl \
+  --output .practice/nut_release.json
+python scripts/score_fixture.py --seeds $(seq 550 561) --release-model .practice/nut_release.json
+```
+
+The collection and scoring commands use the organizer’s engine on the Python import path and the existing motion weights in `RC_WEIGHTS_DIR`. Run the same scoring command without `--release-model` to compare against the controller in the current snapshot. A snapshot with `nut_release.json` enables the learned adjustments at runtime.
 
 ## Check and practice
 

@@ -1,0 +1,141 @@
+"""Find matching fixture seats from the goal images and the public part dimensions."""
+from dataclasses import dataclass
+from math import pi, sqrt
+import re
+
+import cv2
+import numpy as np
+
+from .arm import TABLE, z_rotation
+from .fixture_vision import PartGeometry, fit_part, left_camera, prism, ring, silhouettes
+from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform
+
+
+@dataclass(frozen=True)
+class SeatModel:
+    kind: str
+    size: int
+    center: tuple[float, float]
+    visible_height: float
+    radius: float
+    length: float
+    geometry: PartGeometry
+
+
+def bore(size, xy, length, head, flats, resting_height):
+    total = length + head
+    vertices = np.vstack((prism(ring(size / 2000, 12), -total / 2, total / 2 - head),
+                          prism(ring(flats / sqrt(3), 6, pi / 6), total / 2 - head, total / 2)))
+    geometry = PartGeometry(vertices[:, [2, 0, 1]], {"flat_bolt": resting_height})
+    return SeatModel("bolt", size, xy, .119, flats / sqrt(3), length, geometry)
+
+
+def pocket(size, xy, flats, thickness, floor):
+    radius = flats / sqrt(3)
+    geometry = PartGeometry(prism(ring(radius, 6, pi / 6), -thickness / 2, thickness / 2),
+                            {"flat_nut": thickness / 2, "edge_nut": flats / 2})
+    return SeatModel("nut", size, xy, floor + thickness, radius, thickness, geometry)
+
+
+SEATS = (
+    bore(16, (.0072, .0035), .050, .010, .024, .010),
+    bore(24, (.0072, .086), .070, .015, .036, .015),
+    bore(30, (.0072, -.0825), .100, .0187, .046, .0196),
+    pocket(24, (.07735, -.0825), .036, .0215, .105),
+    pocket(30, (.07735, .07750), .046, .0256, .102),
+    pocket(36, (.07735, -.005), .055, .031, .100),
+)
+WASHER_GEOMETRY = PartGeometry(prism(ring(.030, 20), -.0025, .0025), {"flat_washer": .0025})
+WASHER_SEATS = tuple(SeatModel("washer", seat.size, seat.center, .120, .030, .005, WASHER_GEOMETRY)
+                     for seat in SEATS if seat.kind == "bolt")
+
+
+def seat_evidence(model, fixture, views):
+    center = fixture_transform(np.array([*model.center, TABLE + model.visible_height]), fixture)
+    ring_points = center + np.column_stack((ring(.80 * model.radius, 12), np.zeros(12)))
+    votes = []
+    for camera, current, goal in views:
+        path = np.rint(camera.project(ring_points)).astype(np.int32)
+        mask = np.zeros(goal.shape[:2], dtype=np.uint8)
+        cv2.fillConvexPoly(mask, path, 1)
+        in_seat = mask.astype(bool)
+        if np.count_nonzero(in_seat) < 15:
+            continue
+        changed = np.mean(np.abs(current.astype(np.int16) - goal.astype(np.int16)), axis=2) > 17
+        light = np.mean(goal, axis=2) > 48
+        material = ~cyan(goal) & light
+        votes.append(float(np.mean((changed & material)[in_seat])))
+    return float(np.mean(votes)) if votes else 0.
+
+
+def observed_scene(obs):
+    goals = {name: decode(obs["goal"][name]) for name in ("left", "right", "wrist")}
+    calibration = calibrate(goals["wrist"], goals["right"])
+    if calibration is None:
+        return None, []
+    fixture, wrist, right = calibration
+    left = left_camera(right.focal, fixture, goals["left"])
+    views = [(camera, decode(obs["images"][name]), goals[name])
+             for name, camera in (("wrist", wrist), ("left", left), ("right", right))]
+    return fixture, views
+
+
+def source_masks(views):
+    return [(camera, silhouettes(changed_pixels(current, goal, 0))) for camera, current, goal in views]
+
+
+def locate_staged_part(obs, model, expected):
+    fixture, views = observed_scene(obs)
+    if fixture is None:
+        return None
+    return fit_part(model.kind, source_masks(views), fixture, staged=expected, geometry=model.geometry)
+
+
+def locate_matching_seats(obs):
+    instruction = obs["instruction"].lower()
+    kinds = re.findall(r"\b(bolt|nut|washer)s?\b", instruction)
+    if not kinds:
+        return None, []
+    if not any(term in instruction for term in ("hole", "bore", "pocket", "hex")):
+        return None, []
+    fixture, views = observed_scene(obs)
+    if fixture is None:
+        return None, []
+    named_sizes = {int(size) for size in re.findall(r"\bm(16|24|30|33|36)\b", instruction)}
+    named_sizes.discard(33)
+    supports = [(seat_evidence(model, fixture, views), model) for model in (*SEATS, *WASHER_SEATS)
+                if model.kind in kinds and (not named_sizes or model.size in named_sizes)]
+    supports.sort(key=lambda item: item[0], reverse=True)
+    if not supports or supports[0][0] < .16:
+        return fixture, []
+    multiple = ((" and " in instruction or " then " in instruction) and len(kinds) > 1) or any(
+        f"{kind}s" in instruction for kind in ("bolt", "nut", "washer")
+    )
+    count = 2 if multiple else 1
+    masks = source_masks(views)
+    if count > 1 and len(set(kinds)) > 1:
+        candidates = [next((item for item in supports if item[1].kind == kind), None)
+                      for kind in dict.fromkeys(kinds)]
+        supports = [item for item in candidates if item is not None]
+    candidates = []
+    for evidence, model in supports:
+        if evidence < .16:
+            continue
+        source = fit_part(model.kind, masks, fixture, geometry=model.geometry)
+        if source is not None:
+            candidates.append((evidence, model, source))
+    if count > 1:
+        candidates.sort(key=lambda item: item[2].error)
+    actions = []
+    for evidence, model, source in candidates:
+        if len(actions) == count:
+            break
+        claimed = [previous.center for _, previous in actions]
+        if any(np.linalg.norm(source.center[:2] - other[:2]) < .039 for other in claimed):
+            source = fit_part(model.kind, masks, fixture, geometry=model.geometry, exclude=claimed)
+        if source is not None and source.error < (4.75 if evidence >= .55 else 3.6):
+            actions.append((model, source))
+    # The goal ranks candidate seats by visual evidence. Preserve an explicit
+    # part order in the instruction when it identifies distinct kinds.
+    actions.sort(key=lambda item: kinds.index(item[0].kind))
+    return fixture, actions

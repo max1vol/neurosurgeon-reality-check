@@ -10,7 +10,9 @@ from rc_sdk.policy import Policy
 from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
-from .fixture_vision import locate_fixture_sources
+from .fixture_vision import SourcePose, locate_fixture_sources
+from .goal_vision import SeatModel, locate_matching_seats, locate_staged_part
+from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .vision import fixture_transform, locate, wrist_camera
 
 TRAY = (-.0735, 0.)
@@ -40,6 +42,14 @@ class NutStage:
     center: np.ndarray
     remaining: list["Waypoint"]
     parked_images: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class BoreStage:
+    fixture: np.ndarray
+    seat: SeatModel
+    expected: tuple[np.ndarray, float]
+    remaining: list[tuple[SeatModel, SourcePose]]
 
 
 @dataclass(frozen=True)
@@ -224,7 +234,7 @@ def fixture_clearance(fixture, xy):
     return np.linalg.norm(local - block, axis=-1)
 
 
-def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1.):
+def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1., preopen=None):
     builder = PathBuilder(q)
     above = pick + [.0, .0, .077]
     transit_height = max(.132, release[2] + .055, above[2])
@@ -237,6 +247,8 @@ def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=T
     builder.line(goal_clear, drop_rot, 0., speed)
     builder.release_start = len(builder.moves)
     builder.line(release, drop_rot, 0., .085)
+    if preopen is not None:
+        builder.target(builder.q, preopen, 7, speed)
     builder.target(builder.q, opening, 16, speed)
     builder.line(goal_clear, drop_rot, opening, .16)
     if park:
@@ -244,8 +256,8 @@ def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=T
     return builder
 
 
-def build_nut_path(q, fixture, source, motion, park=True):
-    target = fixture_transform(np.r_[NUT_POCKET, TABLE + .134], fixture)
+def build_nut_path(q, fixture, source, motion, park=True, seat=NUT_POCKET):
+    target = fixture_transform(np.r_[seat, TABLE + .134], fixture)
     seat_yaw = fixture[2] + pi / 2
     initial = frames(q)[5]
     normal = source.rotation[:, 2]
@@ -277,10 +289,11 @@ def build_nut_path(q, fixture, source, motion, park=True):
                             park=park, approach_open=approach_open)
         except ValueError:
             continue
-        cut = path.release_start
-        corner_aperture = .378 if source.mode == "edge_nut" else .394
-        switch = NutRelease(target, release_depth, seat_yaw, len(path.moves) - cut, path.q, park, corner_aperture)
-        path.moves[cut] = replace(path.moves[cut], nut_release=switch)
+        if seat == NUT_POCKET:
+            cut = path.release_start
+            corner_aperture = .378 if source.mode == "edge_nut" else .394
+            switch = NutRelease(target, release_depth, seat_yaw, len(path.moves) - cut, path.q, park, corner_aperture)
+            path.moves[cut] = replace(path.moves[cut], nut_release=switch)
         return path.moves
     return []
 
@@ -319,6 +332,16 @@ def tip_nut(q, fixture, source):
     return builder.moves, center
 
 
+def build_washer_seat(q, fixture, source, seat, motion):
+    grip = yaw_for_opening(z_rotation(fixture[2])[:, 0], frames(q)[5])
+    pick = np.r_[source.center[:2], TABLE + .134]
+    release = fixture_transform(np.r_[seat, BLOCK_TOP + .143], fixture)
+    try:
+        return transfer(q, pick, grip, release, grip, motion["close_steps"], .78, .22, preopen=.49).moves
+    except ValueError:
+        return []
+
+
 def survey_moves(q, palm):
     builder = PathBuilder(q)
     try:
@@ -328,17 +351,19 @@ def survey_moves(q, palm):
     return builder.moves
 
 
-def align_nut_release(q, plan, aperture):
+def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0]):
     # The closed aperture distinguishes a pinch on opposing flats from a
     # pinch on corners. The two alignments for the pocket differ by 30 degrees.
     palm, rotation = frames(q)[4:]
     opening_yaw = atan2(rotation[1, 1], rotation[0, 1])
     desired = plan.seat_yaw + (pi / 6 if aperture >= plan.corner_aperture else 0.)
     shift = (desired - opening_yaw + pi / 6) % (pi / 3) - pi / 6
-    if aperture < .24 or abs(shift) < .025:
+    if abs(shift) < .025:
+        shift = 0.
+    if aperture < .24 or (shift == 0. and adjustment == RELEASE_ADJUSTMENTS[0]):
         return []
     drop = z_rotation(shift) @ rotation
-    release = plan.destination - plan.depth * drop[:, 2]
+    release = plan.destination + adjustment - plan.depth * drop[:, 2]
     high = np.array([*release[:2], palm[2]])
     builder = PathBuilder(q)
     try:
@@ -352,14 +377,16 @@ def align_nut_release(q, plan, aperture):
     return builder.moves
 
 
-def build_bore_path(q, fixture, source, priors, staged=False):
+def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050):
     axis = source.rotation[:, 0]
     turn = rotation_between(axis, UP)
     pivot = np.cross(axis, UP)
     pivot /= np.linalg.norm(pivot)
     base = yaw_for_opening(pivot, frames(q)[5])
     for height, clear_table in ((.031, True), (.039, False)) if staged else ((.039, False), (.031, True)):
-        destination = fixture_transform(np.r_[SMALL_BORE, BLOCK_TOP + height], fixture)
+        extra_height = min((shaft_length - .050) / 2, .010)
+        release_height = BLOCK_TOP + height + extra_height
+        destination = fixture_transform(np.r_[seat, release_height], fixture)
         for opening in (base, base @ np.diag([-1., -1., 1.])):
             for tilt in (.49, .68, .36, .87, .96, 1.03):
                 grip = Rotation.from_rotvec(-tilt * pivot).as_matrix() @ opening
@@ -368,7 +395,8 @@ def build_bore_path(q, fixture, source, priors, staged=False):
                 floor = TABLE + .001 - FINGERTIP_OFFSET * grip[2, 2] + .0135 * abs(grip[2, 0])
                 if clear_table and pick[2] < floor:
                     pick -= ((floor - pick[2]) / -grip[2, 2]) * grip[:, 2]
-                release = destination - FINGERTIP_OFFSET * drop[:, 2]
+                depth = .122 if shaft_length > .09 else .127 if shaft_length > .06 else FINGERTIP_OFFSET
+                release = destination - depth * drop[:, 2]
                 try:
                     return transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
                                     .58, .22, approach_open=.45 if staged else 1.).moves
@@ -377,7 +405,7 @@ def build_bore_path(q, fixture, source, priors, staged=False):
     return []
 
 
-def lay_bolt_flat(q, source, priors):
+def lay_bolt_flat(q, source, priors, resting_height=.010):
     axis = source.rotation[:, 0]
     initial = frames(q)[5]
     closing = np.cross(axis, UP)
@@ -400,7 +428,7 @@ def lay_bolt_flat(q, source, priors):
         depth = .137
     for x, y in ((.525, -.29), (.548, -.26), (.565, -.35)):
         # Put the leaning bolt on its side in the free area beside the fixture.
-        flat_center = np.array([x, y, TABLE + .010])
+        flat_center = np.array([x, y, TABLE + resting_height])
         pick = source.center - .008 * axis - depth * grip[:, 2]
         release = flat_center + lift * UP - .008 * set_down_axis - depth * drop[:, 2]
         pad_floor = FINGERTIP_OFFSET * drop[2, 2] - .018 * abs(drop[2, 0])
@@ -438,10 +466,22 @@ class FastenerPolicy(Policy):
                     or not all(np.isfinite(values).all() for values in (mean, scale, beta))):
                 raise ValueError("invalid bolt pose model")
             self.pose_model = lambda features: np.dot((features - mean) / scale, beta[:11]) + beta[-1] >= 0
+        release_file = path.with_name("nut_release.json")
+        self.release_model = ReleaseModel.load(release_file) if release_file.is_file() else None
         self.episode_id = None
+
+    def nut_release_action(self, q, release, aperture):
+        if self.release_model is None:
+            return 0
+        features = release_features(q, release.destination, release.seat_yaw, release.depth, aperture)
+        return self.release_model.select(features)
 
     def plan(self, obs, initial_right=None):
         instruction = obs["instruction"].lower()
+        task_id = obs.get("task_id")
+        if (task_id and task_id not in ("bolt_to_tray", "bolt_and_nut_to_fixture")
+                and any(term in instruction for term in ("hole", "bore", "pocket", "hex"))):
+            return self.matching_seat_moves(obs) if initial_right is None else []
         if initial_right is None and all(word in instruction for word in ("bolt", "nut", "pocket")):
             fixture, sources = locate_fixture_sources(obs)
             bolt = sources.get("bolt")
@@ -476,6 +516,44 @@ class FastenerPolicy(Policy):
                         continue
                     moves.extend(path)
                     break
+        return moves
+
+    def matching_seat_moves(self, obs):
+        fixture, items = locate_matching_seats(obs)
+        return self.matching_moves(self.commanded, fixture, items)
+
+    def matching_moves(self, start, fixture, items):
+        moves = []
+        for index, (seat, source) in enumerate(items):
+            q = moves[-1].q if moves else start
+            if seat.kind == "nut":
+                path = build_nut_path(q, fixture, source, self.motion["nut_to_fixture"], seat=seat.center)
+            elif seat.kind == "washer":
+                path = build_washer_seat(q, fixture, source, seat.center, self.motion["bolt_to_tray"])
+            else:
+                path = build_bore_path(q, fixture, source, self.motion, seat=seat.center, shaft_length=seat.length)
+                if not path:
+                    path, expected = lay_bolt_flat(q, source, self.motion, seat.geometry.heights["flat_bolt"])
+                    if path:
+                        self.bore_stage = BoreStage(fixture, seat, expected, items[index + 1:])
+                        moves.extend(path)
+                        break
+            if not path:
+                break
+            moves.extend(path)
+        return moves
+
+    def resume_bore_stage(self, obs):
+        stage = self.bore_stage
+        self.bore_stage = None
+        model = stage.seat
+        source = locate_staged_part(obs, model, stage.expected)
+        if source is None:
+            return []
+        moves = build_bore_path(self.commanded, stage.fixture, source, self.motion, staged=True,
+                                seat=model.center, shaft_length=model.length)
+        if moves:
+            moves.extend(self.matching_moves(moves[-1].q, stage.fixture, stage.remaining))
         return moves
 
     def survey_fixture(self, obs, fixture, sources, staged=None):
@@ -536,7 +614,7 @@ class FastenerPolicy(Policy):
     def needs_camera_refresh(self):
         return self.index >= len(self.moves) and (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
-            or self.nut_stage is not None
+            or self.nut_stage is not None or self.bore_stage is not None
         )
 
     def start(self, obs):
@@ -553,6 +631,7 @@ class FastenerPolicy(Policy):
         self.staged_bolt = None
         self.fixture_scan = None
         self.nut_stage = None
+        self.bore_stage = None
         if obs["step"] != 0:
             return
         self.moves = self.plan(obs)
@@ -581,6 +660,9 @@ class FastenerPolicy(Policy):
             return action(delta, self.gripper)
         if self.index >= len(self.moves) and self.nut_stage is not None:
             self.moves = self.resume_nut_stage(obs)
+            self.index = 0
+        if self.index >= len(self.moves) and self.bore_stage is not None:
+            self.moves = self.resume_bore_stage(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.fixture_scan is not None:
             images, fixture, sources, staged = self.fixture_scan
@@ -616,7 +698,11 @@ class FastenerPolicy(Policy):
         target = self.moves[self.index]
         if target.nut_release is not None:
             release = target.nut_release
-            updated = align_nut_release(self.commanded, release, obs["proprio"]["gripper"])
+            aperture = obs["proprio"]["gripper"]
+            choice = self.nut_release_action(self.commanded, release, aperture)
+            updated = align_nut_release(self.commanded, release, aperture, RELEASE_ADJUSTMENTS[choice])
+            if choice and not updated:
+                updated = align_nut_release(self.commanded, release, aperture)
             if updated:
                 self.moves[self.index:self.index + release.replace_count] = updated
             else:
@@ -637,6 +723,7 @@ class FastenerPolicy(Policy):
             self.staged_bolt = None
             self.fixture_scan = None
             self.nut_stage = None
+            self.bore_stage = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
