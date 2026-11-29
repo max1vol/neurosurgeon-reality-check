@@ -165,6 +165,8 @@ def identify_tray_nut(obs, requested_size, tray):
                 ambiguous = clipped_m36_rival(source, masks[1:])
                 if ambiguous is not None:
                     return fixture, model, ambiguous, True
+                if parked_m36_rival(source, fixture, masks, views):
+                    return fixture, model, replace(source, mode="survey_size"), True
         return fixture, model, source, False
     rough = coarse_nut_source(model, masks, fixture)
     if rough is not None:
@@ -183,30 +185,55 @@ def identify_tray_nut(obs, requested_size, tray):
     return None
 
 
+def darker_nut_masks(views):
+    masks = []
+    for camera, frame, _ in views:
+        blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+        steel = (np.mean(frame, axis=2) > 80) & (blue >= red - 7) & (np.ptp(frame, axis=2) < 26)
+        masks.append((camera, silhouettes(steel)))
+    return masks
+
+
 def plausible_m30_nut(source, fixture, masks, views):
     # A bright face can mask the outer edges of an M30 nut in the goal delta.
     model = M30_POCKET_MODEL
     expected = source.center[:2]
-    if parked_m30_fit(model, fixture, expected, masks):
+    return (parked_nut_fit(model, fixture, expected, masks) is not None
+            or parked_nut_fit(model, fixture, expected, darker_nut_masks(views)) is not None)
+
+
+def parked_m36_rival(source, fixture, masks, views):
+    x, y = expected = source.center[:2]
+    if not (.50 < x < .799 and -.532 < y < -.310):
+        return False
+    if (competing_m36_in_mask(fixture, expected, masks)
+            or competing_m36_in_mask(fixture, expected, darker_nut_masks(views))):
         return True
-    edge_masks = []
-    for camera, frame, _ in views:
-        blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
-        steel = (np.mean(frame, axis=2) > 80) & (blue >= red - 7) & (np.ptp(frame, axis=2) < 26)
-        edge_masks.append((camera, silhouettes(steel)))
-    return parked_m30_fit(model, fixture, expected, edge_masks)
+    bright = [(camera, silhouettes(neutral_foreground(frame) & (np.mean(frame, axis=2) > 102)))
+              for camera, frame, _ in views]
+    if competing_m36_in_mask(fixture, expected, bright):
+        return True
+    return clipped_m36_at(source, clipped_nut_views(masks[1:]))
 
 
-def parked_m30_fit(model, fixture, expected, masks):
+def competing_m36_in_mask(fixture, expected, masks):
+    rival = parked_nut_fit(M36_MODEL, fixture, expected, masks)
+    if rival is None:
+        return False
+    requested = parked_nut_fit(M30_POCKET_MODEL, fixture, expected, masks)
+    return requested is None or rival.error <= requested.error + .85
+
+
+def parked_nut_fit(model, fixture, expected, masks):
     height = TABLE + model.geometry.heights["flat_nut"]
     local = [(camera, nearby_nut_silhouettes(camera, shapes, height, expected, .062))
              for camera, shapes in masks]
     alternate = fit_part("nut", local, fixture, staged=(expected, None), geometry=model.geometry)
     if (alternate is None or alternate.error >= 2.85
             or np.linalg.norm(alternate.center[:2] - expected) >= .028):
-        return False
+        return None
     errors = nut_silhouette_errors(alternate, model, local)
-    return len(errors) >= 2 and errors[1] < 3.25
+    return alternate if len(errors) >= 2 and errors[1] < 3.25 else None
 
 
 def nearby_nut_silhouettes(camera, shapes, height, expected, radius):
@@ -240,10 +267,11 @@ def nut_wrist_candidates(obs, search, models):
                 yield model, source
 
 
-def confirm_small_nut_size(obs, search, fixed):
+def confirm_tray_nut_size(obs, search, fixed):
+    rival = M30_POCKET_MODEL if search.model.size == 24 else M36_MODEL
     accepted, larger = [], []
-    for model, source in nut_wrist_candidates(obs, search, (search.model, M30_POCKET_MODEL)):
-        if model.size == 30:
+    for model, source in nut_wrist_candidates(obs, search, (search.model, rival)):
+        if model.size == rival.size:
             if source.error < 3.45:
                 larger.append(source)
         elif source.error < 3.60:
@@ -314,15 +342,19 @@ def bottom_border_silhouette(view):
     return camera, shapes
 
 
+def clipped_m36_at(source, views):
+    if not views:
+        return False
+    # Compare the visible silhouette at the frame boundary.
+    rival = fit_clipped_nut(M36_MODEL, views, source.center[:2])
+    return rival.error < 2.70 and np.linalg.norm(rival.center[:2] - source.center[:2]) < .020
+
+
 def clipped_m36_rival(source, masks):
     if not right_nut_survey_bounds(source.center):
         return None
     views = clipped_nut_views(masks)
-    if not views:
-        return None
-    # Compare at the frame boundary, where the untrimmed M36 fit loses visible support.
-    rival = fit_clipped_nut(M36_MODEL, views, source.center[:2])
-    if rival.error >= 2.70 or np.linalg.norm(rival.center[:2] - source.center[:2]) >= .020:
+    if not clipped_m36_at(source, views):
         return None
     return ClippedNutSource(source.center, source.rotation, "survey_clipped", source.error, views)
 
@@ -413,7 +445,7 @@ def confirm_tray_nut(obs, search):
     if fixture is None:
         return None
     if search.confirm_size:
-        return confirm_small_nut_size(obs, search, source_masks(views[1:]))
+        return confirm_tray_nut_size(obs, search, source_masks(views[1:]))
     if search.close_view:
         return fit_m36_wrist_nut(obs, search, source_masks(views[1:]))
     if search.flattened:

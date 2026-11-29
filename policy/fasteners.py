@@ -914,6 +914,8 @@ class FastenerPolicy(Policy):
                 self.tray_nut_search = TrayNutSearch(fixture, model, source.center, clipped_views=source.views)
             return view
         if source.mode == "survey_size":
+            if model.size == 30 and fixture_clearance(fixture, source.center[:2]) < .105:
+                return []
             view = centered_survey(self.commanded, source.center, .251, ([.40, -.53], [.87, -.03]))
             if view:
                 self.tray_nut_search = TrayNutSearch(fixture, model, source.center, confirm_size=True)
