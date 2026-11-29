@@ -11,9 +11,9 @@ from .fixture_vision import SourcePose, fit_part
 from .goal_vision import (SeatModel, bolt_fit_view_count, coarse_bolt_source, locate_surveyed_bolt,
                           observed_scene, seat_evidence, source_masks)
 from .tray_pair import (MODELS, TrayPairScan, close_confirmation, competing_size_error, fit_near, focus,
-                        place, tray_slot_scores)
+                        place, steel_silhouettes, tray_slot_scores)
 from .tray_nut import tray_goal_masks
-from .vision import decode, fixture_transform
+from .vision import decode, wrist_camera, fixture_transform
 
 TRAY_CLAUSE = re.compile(r"(?:put|place|move|set|lay) (?:the )?m(16|24|30) bolt (?:flat )?(?:in|into|inside) (?:the )?tray")
 BORE_CLAUSE = re.compile(r"(?:put|place|move|set|seat|insert) (?:the )?m(16|24|30) bolt (?:in|into) "
@@ -208,6 +208,28 @@ def survey_bore(q, state):
     return (moves, state) if moves else ([], None)
 
 
+def retarget_large_bore(q, obs, state, views):
+    from .late_empty_retry import checked_leg
+
+    if (state.tray_size != 24 or state.seat.size != 30 or state.angle != 0
+            or state.confirmed_bore is not None or len(views) != 3 or obs["step"] >= 680
+            or obs["proprio"]["gripper"] < .93):
+        return [], None
+    fixed = [(camera, steel_silhouettes(frame)) for camera, frame, _ in views[1:]]
+    source = fit_source(state.seat, fixed, state.fixture, (state.tray, state.bore))
+    if (source is None or not .075 < np.linalg.norm(source.center[:2] - state.bore[:2]) < .180
+            or arm.fixture_clearance(state.fixture, source.center[:2]) < .105
+            or not parked_confirmed(source, state.seat, fixed, state.fixture) or source.error >= 2.30):
+        return [], None
+    updated = replace(state, bore=source.center, confirmed_bore=source, observed=None)
+    moves, _ = survey_bore(q, updated)
+    camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    if (not moves or not checked_leg(q, moves[0], state.fixture)
+            or np.linalg.norm(wrist_camera(moves[-1].q).origin - camera.origin) < .055):
+        return [], None
+    return moves, updated
+
+
 def agreeing_views(current, previous, camera, earlier_camera, *, signed):
     if current is None or previous is None or earlier_camera is None:
         return False
@@ -293,6 +315,10 @@ def finish(policy, obs, state):
         if fixed or agreed or state.confirmed_bore is not None:
             restore = park(q)
             return (restore + policy.matching_moves(arm.HOME, state.fixture, [(state.seat, source)]), None) if restore else ([], None)
+    if source is None:
+        changed, updated = retarget_large_bore(q, obs, state, views)
+        if changed:
+            return changed, updated
     if state.angle < 2:
         return survey_bore(q, replace(state, angle=state.angle + 1, observed=source or state.observed))
     return [], None
