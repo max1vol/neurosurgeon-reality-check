@@ -32,6 +32,7 @@ class TrayPairScan:
     oblique: bool = False
     observation: SourcePose | None = None
     viewpoint: np.ndarray | None = None
+    retargeted: bool = False
 
 
 def requested_pair(instruction):
@@ -114,23 +115,39 @@ def aim_second(obs, scan):
     return aim_from_steel(obs, scan, views, model)
 
 
-def aim_from_steel(obs, scan, views, model):
+def steel_silhouettes(frame):
+    blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+    steel = (np.mean(frame, axis=2) > 87) & (blue >= red - 5) & (np.ptp(frame, axis=2) < 23)
+    return silhouettes(steel)
+
+
+def aim_from_steel(obs, scan, views, model, *, fixed_only=False):
     if not views:
         return None
-    wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
-    masks = []
-    for index, (camera, frame, _) in enumerate(views):
-        if index == 0:
-            camera = wrist
-        blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
-        steel = (np.mean(frame, axis=2) > 87) & (blue >= red - 5) & (np.ptp(frame, axis=2) < 23)
-        masks.append((camera, silhouettes(steel)))
+    fixed = [(camera, steel_silhouettes(frame)) for camera, frame, _ in views[1:]]
+    masks = fixed
+    if not fixed_only:
+        wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+        masks = [(wrist, steel_silhouettes(views[0][1]))] + fixed
     source = fit_part("bolt", masks, scan.fixture, geometry=model.geometry, exclude=(scan.first_center,))
     if (not separate_source(source, scan.first_center) or source.mode != "flat_bolt"
             or source.error > 4.25 or arm.fixture_clearance(scan.fixture, source.center[:2]) < .105):
         return None
-    fixed_errors = silhouette_errors(source, model, masks[1:])
+    fixed_errors = silhouette_errors(source, model, fixed)
     return source.center if fixed_errors and fixed_errors[0] < 3.25 else None
+
+
+def retarget_medium(q, obs, scan):
+    if scan.first_center is None or scan.retargeted or obs["step"] >= 650:
+        return [], None
+    _, views = observed_scene(obs)
+    expected = aim_from_steel(obs, scan, views, MODELS[24], fixed_only=True)
+    if expected is None or not .026 < np.linalg.norm(expected[:2] - scan.expected[:2]) < .085:
+        return [], None
+    moves = focus(q, expected)
+    # Confirm the new anchor from fresh views without carrying over the previous wrist fit.
+    updated = replace(scan, expected=expected, retargeted=True, oblique=False, observation=None, viewpoint=None)
+    return (moves, updated) if moves else ([], None)
 
 
 def close_confirmation(obs, size, scan):
@@ -145,10 +162,15 @@ def close_confirmation(obs, size, scan):
     _, views = observed_scene(obs)
     fixed = source_masks(views[1:])
     model = MODELS[size]
+    wrist_views = [[(camera, silhouettes(mask))] for mask in masks]
+    larger = []
+    if size == 24:
+        # A fragment in one mask can fit M24 while a different mask shows the whole M30.
+        larger = [fit_near(MODELS[30], wrist, scan.fixture, scan.expected, .093) for wrist in wrist_views]
+        larger = [fit for fit in larger if fit is not None and fit.error < 3.25]
     wrist_fits, confirmed = [], []
     distinct_view = scan.viewpoint is not None and np.linalg.norm(camera.origin - scan.viewpoint) >= .055
-    for mask in masks:
-        wrist = [(camera, silhouettes(mask))]
+    for wrist in wrist_views:
         source = fit_near(model, wrist, scan.fixture, scan.expected, .093)
         if (not separate_source(source, scan.first_center) or source.error >= 3.9
                 or np.linalg.norm(source.center[:2] - scan.expected[:2]) >= .075
@@ -156,6 +178,9 @@ def close_confirmation(obs, size, scan):
             continue
         competing = competing_size_error(size, wrist, scan.fixture, source, .041, .037)
         if competing < source.error + .58:
+            continue
+        if any(fit.error + .30 < source.error and np.linalg.norm(fit.center[:2] - source.center[:2]) < .024
+               and abs(fit.rotation[:, 0] @ source.rotation[:, 0]) > .90 for fit in larger):
             continue
         errors = silhouette_errors(source, model, fixed)
         if errors and errors[0] < 4.8:
@@ -215,7 +240,7 @@ def finish(q, obs, scan, motion):
     source, observed, viewpoint = close_confirmation(obs, size, scan)
     if source is None:
         if scan.oblique:
-            return [], None
+            return retarget_medium(q, obs, scan)
         moves = focus(q, scan.expected, oblique=True)
         updated = replace(scan, oblique=True, observation=observed, viewpoint=viewpoint)
         return (moves, updated) if moves else ([], None)
