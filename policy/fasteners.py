@@ -12,8 +12,8 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, coarse_bolt_source,
-                          locate_matching_seats, locate_staged_part, locate_surveyed_bolt,
+from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate_bolt_setdowns,
+                          clear_nut_setdowns, coarse_bolt_source, locate_matching_seats, locate_staged_part, locate_surveyed_bolt,
                           locate_surveyed_nut, observed_scene, opposite_bolt_fit, separated_bolt_size_conflict, source_masks)
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
@@ -611,7 +611,7 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
     return []
 
 
-def lay_bolt_flat(q, source, priors, resting_height=.010):
+def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29), (.548, -.26), (.565, -.35))):
     axis = source.rotation[:, 0]
     initial = frames(q)[5]
     closing = np.cross(axis, UP)
@@ -633,7 +633,7 @@ def lay_bolt_flat(q, source, priors, resting_height=.010):
         lift = .017
         # Lower the pads for a better pinch on distant bolts lying flat on the table.
         depth = .132 if source.center[1] < -.40 else .137
-    for x, y in ((.525, -.29), (.548, -.26), (.565, -.35)):
+    for x, y in spots:
         # Put the leaning bolt on its side in the free area beside the fixture.
         flat_center = np.array([x, y, TABLE + resting_height])
         pick = source.center - .008 * axis - depth * grip[:, 2]
@@ -712,7 +712,7 @@ class FastenerPolicy(Policy):
                 survey = self.survey_fixture(obs, fixture, sources)
                 if survey:
                     return survey
-            moves = self.fixture_moves(fixture, sources)
+            moves = self.fixture_moves(fixture, sources, obs)
             if moves:
                 return moves
         fixture, targets = locate(obs, initial_right, self.pose_model)
@@ -1309,7 +1309,7 @@ class FastenerPolicy(Policy):
                     and np.linalg.norm(refined.center[:2] - prior.center[:2]) < .105):
                 sources["nut"] = refined
         if scan.staged is None:
-            return self.fixture_moves(fixture, sources)
+            return self.fixture_moves(fixture, sources, dict(obs, images=scan.images))
         if "bolt" in sources:
             return build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
                                    staged=True, check_pickup=True)
@@ -1318,7 +1318,7 @@ class FastenerPolicy(Policy):
             return self.resurvey_staged_bolt(scan)
         return []
 
-    def fixture_moves(self, fixture, sources):
+    def fixture_moves(self, fixture, sources, observed):
         moves = []
         nut = sources.get("nut")
         bolt = sources.get("bolt")
@@ -1326,20 +1326,27 @@ class FastenerPolicy(Policy):
             if nut.mode == "edge_nut":
                 moves, center = tip_nut(self.commanded, fixture, nut)
                 if moves:
-                    self.nut_stage = NutStage(fixture, center, self.bolt_moves(HOME, fixture, bolt))
+                    self.nut_stage = NutStage(fixture, center, self.bolt_moves(HOME, fixture, bolt, observed))
                     return moves
             moves = build_nut_path(self.commanded, fixture, nut, self.motion["nut_to_fixture"],
                                    park=bolt is None or nut.mode == "edge_nut")
         q = moves[-1].q if moves else self.commanded
-        moves.extend(self.bolt_moves(q, fixture, bolt))
+        moves.extend(self.bolt_moves(q, fixture, bolt, observed))
         return moves
 
-    def bolt_moves(self, q, fixture, bolt):
+    def bolt_moves(self, q, fixture, bolt, observed):
         if bolt is None:
             return []
         path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion, check_pickup=True)
         if not path:
             path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion)
+            if path:
+                centers = ((.488, -.300), (.525, -.351), (.495, -.352))
+                # Keep the full setdown footprint at least 60 mm from the fixture.
+                centers = [center for center in centers if fixture_clearance(fixture, center) >= .110]
+                alternate = alternate_bolt_setdowns(observed, self.staged_bolt, centers)
+                if alternate is not None:
+                    path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion, spots=alternate)
         return path
 
     def retry_empty_staged_pickup(self, pickup):

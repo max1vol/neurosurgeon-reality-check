@@ -8,7 +8,7 @@ import numpy as np
 
 from .arm import TABLE, z_rotation
 from .fixture_vision import DIRECTIONS, PartGeometry, SourcePose, fit_part, left_camera, prism, ring, silhouettes
-from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform, neutral_foreground, wrist_camera
+from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform, mask_at, neutral_foreground, wrist_camera
 
 
 @dataclass(frozen=True)
@@ -133,6 +133,41 @@ def clear_nut_setdowns(obs, centers):
         if coverage and max(coverage) <= .10:
             clear.append(xy)
     return clear
+
+
+def alternate_bolt_setdowns(obs, staged, centers):
+    _, views = observed_scene(obs)
+    if len(views) != 3:
+        return None
+    masks = [(camera, neutral_foreground(current)) for camera, current, _ in views]
+    xy, heading = staged
+    # Allow for displacement as the M16 settles on the table.
+    samples = np.stack(np.meshgrid(np.arange(-.042, .043, .004), np.arange(-.022, .023, .004),
+                                   np.arange(TABLE + .004, TABLE + .034, .004), indexing="ij"), axis=-1)
+    samples = samples.reshape(-1, 3)
+    samples[:, :2] = samples[:, :2] @ z_rotation(np.radians(heading))[:2, :2].T
+
+    def votes_at(center):
+        world = samples + [*center, 0.]
+        votes = np.zeros(len(samples), dtype=np.uint8)
+        for camera, mask in masks:
+            pixels = camera.project(world)
+            height, width = mask.shape
+            if np.any(pixels < [2, 2]) or np.any(pixels > [width - 3, height - 3]):
+                return None
+            votes += mask_at(mask, pixels)
+        return votes
+
+    original = votes_at(xy)
+    # Look for foreground at the same table location in all three views.
+    if original is None or np.count_nonzero(original == 3) < 64:
+        return None
+    alternatives = []
+    for center in centers:
+        votes = votes_at(center)
+        if votes is not None and np.count_nonzero(votes >= 2) <= 12:
+            alternatives.append(center)
+    return alternatives
 
 
 def locate_staged_part(obs, model, expected, *, exclude=()):
