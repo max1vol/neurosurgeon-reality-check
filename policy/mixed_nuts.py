@@ -35,6 +35,7 @@ class MixedNuts:
     angle: int = 0
     previous: SourcePose | None = None
     viewpoint: np.ndarray | None = None
+    swapped: bool = False
 
 
 def requested(instruction):
@@ -173,12 +174,11 @@ def wrist_source(obs, state, views):
             min(strong, key=lambda pose: pose.error, default=None), camera.origin)
 
 
-def wrist_bolt_source(obs, state, views):
+def wrist_bolt_source(obs, state, views, point, other_point):
     camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
     model = state.seat
-    point = state.fixture_source
     source = locate_surveyed_bolt(obs, state.fixture, model, point)
-    if (source is None or source.error >= 3.85 or not separated(source.center, state.tray)
+    if (source is None or source.error >= 3.85 or not separated(source.center, other_point)
             or arm.fixture_clearance(state.fixture, source.center[:2]) < .075):
         return None, None, camera.origin
     for other in mixed_bolts.MODELS.values():
@@ -222,13 +222,21 @@ def finish(policy, obs, state):
         return survey(q, replace(state, phase="fixture_scan", angle=0, viewpoint=None))
     is_bore = state.phase == "fixture_scan" and state.seat.kind == "bolt"
     if is_bore:
-        source, strong, viewpoint = wrist_bolt_source(obs, state, views)
+        source, strong, viewpoint = wrist_bolt_source(obs, state, views, state.fixture_source, state.tray)
         agreed = mixed_bolts.agreeing_views(strong, state.previous, viewpoint, state.viewpoint, signed=True)
     else:
         source, strong, viewpoint = wrist_source(obs, state, views)
         agreed = agreeing_views(strong, state.previous, viewpoint, state.viewpoint)
     if source is None and agreed:
         source = strong
+    if (source is None and state.phase == "tray_scan" and state.seat.kind == "bolt" and not state.swapped):
+        bolt, _, _ = wrist_bolt_source(obs, state, views, state.tray, state.fixture_source)
+        if bolt is not None:
+            # The alleged nut site is a bolt in both cameras. Verify the other site before contact.
+            flat_nut_height = arm.TABLE + TRAY_NUT.geometry.heights["flat_nut"]
+            tray = np.r_[state.fixture_source[:2], flat_nut_height]
+            return survey(q, replace(state, tray=tray, fixture_source=bolt.center, swapped=True,
+                                     angle=0, previous=None, viewpoint=None))
     if source is None:
         if state.angle >= 2:
             return [], None
