@@ -13,6 +13,7 @@ from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotatio
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (SeatModel, locate_matching_seats, locate_staged_part,
                           locate_surveyed_bolt, locate_surveyed_nut)
+from .held_nut import HeldNutModel
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt
 from .vision import fixture_transform, locate, wrist_camera
@@ -389,7 +390,7 @@ def survey_moves(q, palm):
     return builder.moves
 
 
-def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0]):
+def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0], held_offset=None):
     # The closed aperture distinguishes a pinch on opposing flats from a
     # pinch on corners. The two alignments for the pocket differ by 30 degrees.
     palm, rotation = frames(q)[4:]
@@ -398,10 +399,12 @@ def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0]):
     shift = (desired - opening_yaw + pi / 6) % (pi / 3) - pi / 6
     if abs(shift) < .025:
         shift = 0.
-    if aperture < .24 or (shift == 0. and adjustment == RELEASE_ADJUSTMENTS[0]):
+    if aperture < .24 or (shift == 0. and adjustment == RELEASE_ADJUSTMENTS[0] and held_offset is None):
         return []
     drop = z_rotation(shift) @ rotation
     release = plan.destination + adjustment - plan.depth * drop[:, 2]
+    if held_offset is not None:
+        release[:2] -= drop[:2, :2] @ held_offset
     high = np.array([*release[:2], palm[2]])
     builder = PathBuilder(q)
     try:
@@ -557,6 +560,8 @@ class FastenerPolicy(Policy):
             self.pose_model = lambda features: np.dot((features - mean) / scale, beta[:11]) + beta[-1] >= 0
         release_file = path.with_name("nut_release.json")
         self.release_model = ReleaseModel.load(release_file) if release_file.is_file() else None
+        held_file = path.with_name("held_nut.json")
+        self.held_nut_model = HeldNutModel.load(held_file) if held_file.is_file() else None
         self.episode_id = None
 
     def nut_release_action(self, q, release, aperture):
@@ -875,7 +880,10 @@ class FastenerPolicy(Policy):
         return builder.moves + stage.remaining
 
     def needs_camera_refresh(self):
-        return self.index >= len(self.moves) and (
+        if self.index < len(self.moves):
+            release = self.moves[self.index].nut_release
+            return self.held_nut_model is not None and release is not None and release.depth == .127
+        return (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
@@ -995,7 +1003,13 @@ class FastenerPolicy(Policy):
             release = target.nut_release
             aperture = obs["proprio"]["gripper"]
             choice = self.nut_release_action(self.commanded, release, aperture)
-            updated = align_nut_release(self.commanded, release, aperture, RELEASE_ADJUSTMENTS[choice])
+            held_offset = None
+            if self.held_nut_model is not None and aperture > .24 and release.depth == .127:
+                held_offset = self.held_nut_model.release_offset(obs)
+            adjustment = RELEASE_ADJUSTMENTS[choice]
+            updated = align_nut_release(self.commanded, release, aperture, adjustment, held_offset)
+            if held_offset is not None and not updated:
+                updated = align_nut_release(self.commanded, release, aperture, adjustment)
             if choice and not updated:
                 updated = align_nut_release(self.commanded, release, aperture)
             if updated:

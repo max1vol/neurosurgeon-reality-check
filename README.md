@@ -46,6 +46,20 @@ python scripts/score_fixture.py --seeds $(seq 550 561) --release-model .practice
 
 The collection and scoring commands use the organizer’s engine on the Python import path and the existing motion weights in `RC_WEIGHTS_DIR`. Run the same scoring command without `--release-model` to compare against the controller in the current snapshot. A snapshot with `nut_release.json` enables the learned adjustments at runtime.
 
+### Train the wrist-camera nut offset model
+
+The wrist model estimates the center offset of a held M30 nut before release. The collector uses public simulator poses as training labels. At runtime the model reads the wrist image and measured joint positions.
+
+```sh
+mkdir -p .practice
+python scripts/train_held_nut.py collect --seeds $(seq 820 860) --output .practice/held-nut-train.jsonl
+python scripts/train_held_nut.py collect --seeds $(seq 880 895) --output .practice/held-nut-validation.jsonl
+python scripts/train_held_nut.py fit --train .practice/held-nut-train.jsonl \
+  --validation .practice/held-nut-validation.jsonl --output weights/held_nut.json
+```
+
+Include `held_nut.json` in the weights snapshot to enable the correction.
+
 ## Check and practice
 
 The official self-test also needs the bundled SDK’s FastAPI and Uvicorn dependencies. The policy uses NumPy, SciPy, and OpenCV, which the published policy image provides.
