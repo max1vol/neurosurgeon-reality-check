@@ -210,6 +210,10 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
             drop_height = .097 if approach_tilt > .80 else .072
             release = np.array([*zone[:2], TABLE + drop_height]) - held_offset
             release[2] = max(release[2], TABLE + .030 - FINGERTIP_OFFSET * drop_rot[2, 2])
+            if abs(axis[2]) > .90 and part.span < .085:
+                # A short upright silhouette can understate the offset of the held bolt.
+                clearance = BLOCK_TOP + .012 - FINGERTIP_OFFSET * drop_rot[2, 2]
+                release[2] = max(release[2], clearance)
     elif kind == "nut":
         drop_rot = grip_rot
         release = np.array([*zone[:2], BLOCK_TOP + .150])
