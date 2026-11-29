@@ -1,10 +1,15 @@
 """One observation-gated recovery for an empty retry on a far public M16."""
 
+from dataclasses import replace
+from math import atan2, degrees
+
 import numpy as np
 
 from . import fasteners as arm
 from .fixture_vision import fit_part, silhouettes
-from .goal_vision import M16_BORE_MODEL, SEATS
+from .goal_vision import M16_BORE_MODEL, SEATS, observed_scene, source_masks
+from .tray_nut import nut_silhouette_errors as silhouette_errors
+from .tray_pair import fit_near
 from .vision import decode, neutral_foreground, wrist_camera
 
 
@@ -55,6 +60,73 @@ def confirmed_late_source(obs, source, fixture):
                 and larger.error <= fits[index].error + .25):
             return None
     return selected
+
+
+def confirmed_staged_heading(obs, parked_images, prior, fixture):
+    _, parked = observed_scene(dict(obs, images=parked_images))
+    if len(parked) != 3:
+        return None
+    frame = decode(obs["images"]["wrist"])
+    camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    foreground = neutral_foreground(frame) & (np.mean(frame, axis=2) > 118)
+    views = [(camera, silhouettes(foreground))] + source_masks(parked[2:])
+    axis = prior.rotation[:, 0]
+    heading = degrees(atan2(axis[1], axis[0]))
+    forward, reverse = [
+        fit_part("bolt", views, fixture, (prior.center[:2], yaw), camera, M16_BORE_MODEL.geometry)
+        for yaw in (heading, heading + 180)
+    ]
+    if (forward is None or reverse is None or forward.error > 2.2
+            or forward.error + .25 >= reverse.error or forward.rotation[:, 0] @ axis < .96
+            or np.linalg.norm(forward.center[:2] - prior.center[:2]) > .020
+            or arm.fixture_clearance(fixture, forward.center[:2]) < .075):
+        return None
+    for view in views:
+        best = silhouette_errors(forward, M16_BORE_MODEL, [view])
+        other = silhouette_errors(reverse, M16_BORE_MODEL, [view])
+        if not best or not other or best[0] + .12 >= other[0]:
+            return None
+    medium = next(model for model in SEATS if model.kind == "bolt" and model.size == 24)
+    rival = fit_near(medium, views, fixture, forward.center, .044)
+    if (rival is not None and rival.error <= forward.error + .50
+            and np.linalg.norm(rival.center[:2] - forward.center[:2]) < .030):
+        return None
+    return forward
+
+
+def upright_staged_retry(q, source, fixture, motion):
+    axis = source.rotation[:, 0]
+    # Raise the flat shaft with a vertical approach, then turn it upright at transit height.
+    grip = arm.yaw_for_opening(np.cross(axis, arm.UP), arm.frames(q)[5])
+    pick = source.center - .010 * axis - .132 * grip[:, 2]
+    pick[2] = max(pick[2], arm.TABLE + .142)
+    drop = arm.rotation_between(axis, arm.UP) @ grip
+    center = arm.fixture_transform(np.r_[arm.SMALL_BORE, arm.BLOCK_TOP + .044], fixture)
+    release = center - drop @ (grip.T @ (source.center - pick))
+    opening = .58
+    span = .032 + .055 * opening
+    pads = np.array([(x, y, z) for x in (-.018, .018) for y in (-span, span) for z in (.105, .141)])
+    if np.min((release + pads @ drop.T)[:, 2]) < arm.BLOCK_TOP + .012:
+        return []
+    try:
+        path = arm.transfer(q, pick, grip, release, drop, motion["close_steps"], opening, .20,
+                            approach_open=.24, pickup_fixture=fixture)
+    except ValueError:
+        return []
+    close = path.lift_start - 1
+    path.moves.insert(close, replace(path.moves[close], gripper=.24, dwell=6))
+    path.lift_start += 1
+    path.lift_end += 1
+    path.release_start += 1
+    start, aperture = q, 1.
+    for move in path.moves[:path.release_start]:
+        if arm.pickup_crosses_fixture(start, move.q, max(aperture, move.gripper), fixture, check_home=True):
+            return []
+        start, aperture = move.q, move.gripper
+    pickup = arm.BoltPickup(fixture, source, path.lift_end - path.lift_start, True)
+    move = path.moves[path.lift_start]
+    path.moves[path.lift_start] = replace(move, late_retry_pickup=pickup, verify_late_retry=True)
+    return path.moves
 
 
 def checked_leg(start, waypoint, fixture, opening=1.):

@@ -1586,6 +1586,21 @@ class FastenerPolicy(Policy):
         if (bolt is None or np.linalg.norm(bolt.center[:2] - center) > .060
                 or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055):
             return []
+        if (obs["task_id"] == "bolt_and_nut_to_fixture" and pickup.staged and not retry.opposite_end
+                and retry.parked_images is not None and obs["step"] < 800
+                and pickup.source.mode == "flat_bolt" and pickup.source.error < 2.0
+                and bolt.rotation[:, 0] @ direction < -.80):
+            from .late_empty_retry import (checked_leg, confirmed_staged_heading, estimated_ticks_to_release,
+                                           upright_staged_retry)
+
+            source = confirmed_staged_heading(obs, retry.parked_images, pickup.source, pickup.fixture)
+            if source is not None:
+                checked = upright_staged_retry(self.commanded, source, pickup.fixture,
+                                              self.motion["bolt_to_fixture"])
+                estimate = estimated_ticks_to_release(self.commanded, checked)
+                if (checked and estimate is not None and obs["step"] + estimate + 32 < 1200
+                        and checked_leg(self.commanded, checked[0], pickup.fixture)):
+                    return checked
         eligible = (obs["task_id"] == "bolt_and_nut_to_fixture" and bolt.mode == "flat_bolt"
                     and bolt.center[1] < -.43)
         path = build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True,
