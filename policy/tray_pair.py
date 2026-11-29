@@ -108,7 +108,29 @@ def aim_second(obs, scan):
     source = fit_part("bolt", masks, scan.fixture, geometry=model.geometry, exclude=(scan.first_center,))
     if not separate_source(source, scan.first_center):
         source = coarse_bolt_source(model, masks, scan.fixture, (scan.first_center,))
-    return source.center if separate_source(source, scan.first_center) else None
+    if separate_source(source, scan.first_center):
+        return source.center
+    # When goal subtraction breaks up the outline, use steel color only to aim a fresh survey.
+    return aim_from_steel(obs, scan, views, model)
+
+
+def aim_from_steel(obs, scan, views, model):
+    if not views:
+        return None
+    wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    masks = []
+    for index, (camera, frame, _) in enumerate(views):
+        if index == 0:
+            camera = wrist
+        blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+        steel = (np.mean(frame, axis=2) > 87) & (blue >= red - 5) & (np.ptp(frame, axis=2) < 23)
+        masks.append((camera, silhouettes(steel)))
+    source = fit_part("bolt", masks, scan.fixture, geometry=model.geometry, exclude=(scan.first_center,))
+    if (not separate_source(source, scan.first_center) or source.mode != "flat_bolt"
+            or source.error > 4.25 or arm.fixture_clearance(scan.fixture, source.center[:2]) < .105):
+        return None
+    fixed_errors = silhouette_errors(source, model, masks[1:])
+    return source.center if fixed_errors and fixed_errors[0] < 3.25 else None
 
 
 def close_confirmation(obs, size, scan):
