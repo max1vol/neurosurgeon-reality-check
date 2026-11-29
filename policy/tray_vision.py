@@ -1,10 +1,12 @@
-"""Find a released bolt resting on the tray lip from parked RGB views."""
+"""Locate fasteners that slip onto the fixture or tray wall."""
 import cv2
 import numpy as np
 from scipy import ndimage
+from scipy.optimize import least_squares
 
 from .arm import TABLE, z_rotation
-from .fixture_vision import left_camera
+from .fixture_vision import DIRECTIONS, left_camera, silhouettes
+from .goal_vision import WASHER_GEOMETRY
 from .vision import Part, calibrate, cyan, decode, fixture_transform, flat_parts, mask_at, wrist_camera
 
 TRAY_GRID = np.stack(np.meshgrid(np.arange(-.17, -.026, .004), np.arange(-.15, .151, .004),
@@ -86,4 +88,72 @@ def locate_block_washer(obs):
     for part in views[0]:
         if any(np.linalg.norm(part.center - other.center) < .025 for other in views[1]):
             return fixture, part
+    if views[1]:
+        # The wrist can crop a washer on the far edge of the block.
+        goal = decode(obs["goal"]["left"])
+        left = left_camera(right.focal, fixture, goal)
+        shapes = silhouettes(released_part_mask(decode(obs["images"]["left"]), goal))
+        for part in views[1]:
+            if not (.048 < part.span < .081 and part.width > .047):
+                continue
+            points = left.project(WASHER_GEOMETRY.vertices + part.center)
+            support = (points @ DIRECTIONS.T).max(axis=0)
+            if any(np.mean(np.abs(support - shape.support)) < 2.5 for shape in shapes):
+                return fixture, part
     return fixture, None
+
+
+def washer_edge_rotation(yaw, tilt):
+    across = np.array([-np.sin(yaw), np.cos(yaw), 0.])
+    normal = np.array([np.cos(tilt) * np.cos(yaw), np.cos(tilt) * np.sin(yaw), np.sin(tilt)])
+    return np.column_stack((across, np.cross(normal, across), normal))
+
+
+def locate_edge_washer(obs):
+    names = ("wrist", "right", "left")
+    goals = {name: decode(obs["goal"][name]) for name in names}
+    calibration = calibrate(goals["wrist"], goals["right"])
+    if calibration is None:
+        return None, None
+    fixture, _, right = calibration
+    wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    left = left_camera(right.focal, fixture, goals["left"])
+    views, ray_matrices, ray_targets = [], [], []
+    block = np.array([*fixture[:2], TABLE + .103])
+    for name, camera in zip(names, (wrist, right, left)):
+        mask = released_part_mask(decode(obs["images"][name]), goals[name])
+        nearby = camera.project(block)
+        shapes = [shape for shape in silhouettes(mask)
+                  if 8. < shape.radius < 36. and np.linalg.norm(shape.center - nearby) < 155.]
+        if len(shapes) != 1:
+            return fixture, None
+        shape = shapes[0]
+        views.append((camera, shape))
+        ray = camera.on_plane(shape.center[None, :], TABLE + .103)[0] - camera.origin
+        ray /= np.linalg.norm(ray)
+        matrix = np.eye(3) - np.outer(ray, ray)
+        ray_matrices.append(matrix)
+        ray_targets.append(matrix @ camera.origin)
+
+    center = np.linalg.lstsq(np.vstack(ray_matrices), np.concatenate(ray_targets), rcond=None)[0]
+    local = (center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
+    if not (TABLE + .060 < center[2] < TABLE + .140 and -.060 < local[0] < .160 and abs(local[1]) < .150):
+        return fixture, None
+    if min(local[0] + .026, .125 - local[0], .115 - abs(local[1])) > .030:
+        return fixture, None
+
+    def residual(params):
+        points = params[:3] + WASHER_GEOMETRY.vertices @ washer_edge_rotation(*params[3:]).T
+        return np.concatenate([(camera.project(points) @ DIRECTIONS.T).max(axis=0) - shape.support
+                               for camera, shape in views])
+
+    best_error, washer = 2.25, None
+    for yaw in np.linspace(0., np.pi, 5):
+        bounds = (np.r_[center - .025, yaw - .7, -.36], np.r_[center + .025, yaw + .7, .36])
+        fit = least_squares(residual, np.r_[center, yaw, 0.], bounds=bounds,
+                            loss="soft_l1", f_scale=2., max_nfev=24)
+        error = np.mean(np.abs(fit.fun))
+        if error < best_error:
+            best_error = error
+            washer = (fit.x[:3], washer_edge_rotation(*fit.x[3:])[:, 2])
+    return fixture, washer

@@ -102,6 +102,21 @@ def locate_surveyed_bolt(obs, fixture, model, expected):
     return source if source is not None and np.linalg.norm(source.center[:2] - expected[:2]) <= .055 else None
 
 
+def locate_surveyed_nut(obs, fixture, model, expected):
+    frame = decode(obs["images"]["wrist"])
+    camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    steel = neutral_foreground(frame) & (np.mean(frame, axis=2) > 100)
+    shapes = silhouettes(steel)
+    if not shapes:
+        return None
+    # The initial silhouette may be partly hidden by the fixture. Allow a
+    # wider search in this closer view while excluding unrelated workpieces.
+    centers = camera.on_plane(np.array([shape.center for shape in shapes]), expected[2])
+    near = [shape for shape, center in zip(shapes, centers)
+            if np.linalg.norm(center[:2] - expected[:2]) <= .14]
+    return fit_part("nut", [(camera, near)], fixture, geometry=model.geometry)
+
+
 def locate_matching_seats(obs):
     instruction = obs["instruction"].lower()
     kinds = re.findall(r"\b(bolt|nut|washer)s?\b", instruction)

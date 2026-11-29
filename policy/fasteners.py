@@ -11,9 +11,10 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import SeatModel, locate_matching_seats, locate_staged_part, locate_surveyed_bolt
+from .goal_vision import (SeatModel, locate_matching_seats, locate_staged_part,
+                          locate_surveyed_bolt, locate_surveyed_nut)
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
-from .tray_vision import locate_block_washer, locate_perched_bolt
+from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt
 from .vision import fixture_transform, locate, wrist_camera
 
 TRAY = (-.0735, 0.)
@@ -334,15 +335,18 @@ def tip_nut(q, fixture, source):
     if direction[:2] @ (source.center[:2] - fixture[:2]) < 0:
         direction *= -1.
     center = source.center[:2] + .036 * direction[:2]
-    # Keep a flattened nut within the camera views' reliable pickup area.
-    if center[0] > .86:
+    # Keep the flattened nut within reach of the pickup and wrist survey.
+    if center[0] > .89:
         return [], None
-    # Allow room for both the closed pads and the nut as it falls away.
-    stroke = source.center[:2] + np.linspace(-.046, .055, 9)[:, None] * direction[:2]
-    if np.min(fixture_clearance(fixture, stroke)) < .030:
+    # Start closer to the nut when the fixture limits room behind it.
+    for setback in (.046, .035, .028):
+        stroke = source.center[:2] + np.linspace(-setback, .055, 9)[:, None] * direction[:2]
+        if np.min(fixture_clearance(fixture, stroke)) >= .030:
+            break
+    else:
         return [], None
     pose = source.center + (.017 + FINGERTIP_OFFSET) * UP
-    start = pose - .046 * direction
+    start = pose - setback * direction
     end = pose + .009 * direction
     above = np.array([0., 0., .085])
     palm, rotation = frames(q)[4:]
@@ -451,6 +455,10 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                     *, check_pickup=False, retry=False, over_washer=False):
     if shaft_length > .09:
         return build_large_bore_path(q, fixture, source, priors, seat)
+    approach_open = .41 if retry else .45 if staged else 1.
+    if approach_open == 1. and shaft_length <= .06 and fixture_clearance(fixture, source.center[:2]) < .14:
+        # The open outer links can catch the fixture at a tilted pickup.
+        approach_open = .57
     axis = source.rotation[:, 0]
     turn = rotation_between(axis, UP)
     pivot = np.cross(axis, UP)
@@ -474,7 +482,6 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                 depth = .127 if shaft_length > .06 else FINGERTIP_OFFSET
                 release = destination - depth * drop[:, 2]
                 try:
-                    approach_open = .41 if retry else .45 if staged else 1.
                     path = transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
                                     .58, .22, approach_open=approach_open)
                 except ValueError:
@@ -646,17 +653,36 @@ class FastenerPolicy(Policy):
             return []
         fixture, part = locate_block_washer(obs)
         if part is None:
-            return []
+            return self.retry_edge_washer(obs)
         try:
             item = ("washer", "bolt_to_tray", part, TRAY)
             return build_skill(self.commanded, fixture, item, self.motion, align_washer=False)
         except ValueError:
             return []
 
+    def retry_edge_washer(self, obs):
+        fixture, washer = locate_edge_washer(obs)
+        if washer is None:
+            return []
+        center, normal = washer
+        # Grip the upper rim across the faces while clearing the block top.
+        grip = yaw_for_opening(normal, frames(self.commanded)[5])
+        tray_long = np.array([-np.sin(fixture[2]), np.cos(fixture[2]), 0.])
+        drop = yaw_for_opening(tray_long, grip)
+        pick = np.array([*center[:2], max(BLOCK_TOP + FINGERTIP_OFFSET + .008, center[2] + .146)])
+        release = fixture_transform(np.array([*TRAY, 0.]), fixture)
+        release[2] = TABLE + FINGERTIP_OFFSET + .060
+        try:
+            return transfer(self.commanded, pick, grip, release, drop, 18, 1., .18, approach_open=.70).moves
+        except ValueError:
+            return []
+
     def matching_seat_moves(self, obs):
         fixture, items = locate_matching_seats(obs)
         for index, (seat, source) in enumerate(items):
-            if seat.kind != "bolt" or seat.size != 30 or source.error < 2.12:
+            survey_bolt = seat.kind == "bolt" and seat.size == 30 and source.error >= 2.12
+            survey_nut = seat.kind == "nut" and seat.size == 36
+            if not (survey_bolt or survey_nut):
                 continue
             home, rotation = frames(HOME)[4:]
             height = .27
@@ -668,7 +694,7 @@ class FastenerPolicy(Policy):
             xy = np.clip(source.center[:2] + home[:2] - center, [.49, -.49], [.81, -.04])
             scan = survey_moves(self.commanded, np.r_[xy, height])
             if scan:
-                self.large_bore_scan = (fixture, items, index)
+                self.matching_source_scan = (fixture, items, index, False)
                 return scan
             break
         if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
@@ -681,11 +707,20 @@ class FastenerPolicy(Policy):
             return moves
         return self.matching_moves(self.commanded, fixture, items, solo_washer=len(items) == 1)
 
-    def resume_large_bore_scan(self, obs):
-        fixture, items, index = self.large_bore_scan
-        self.large_bore_scan = None
+    def resume_matching_source_scan(self, obs):
+        fixture, items, index, second_view = self.matching_source_scan
+        self.matching_source_scan = None
         seat, source = items[index]
-        refined = locate_surveyed_bolt(obs, fixture, seat, source.center)
+        refine = locate_surveyed_nut if seat.kind == "nut" else locate_surveyed_bolt
+        refined = refine(obs, fixture, seat, source.center)
+        if refined is None and seat.kind == "nut" and not second_view:
+            # Move the arm's shadow across the table before looking again.
+            palm = frames(self.commanded)[4]
+            xy = np.clip(palm[:2] + [-.035, .055], [.49, -.49], [.81, -.04])
+            scan = survey_moves(self.commanded, np.r_[xy, palm[2]])
+            if scan:
+                self.matching_source_scan = (fixture, items, index, True)
+                return scan
         if refined is not None:
             items[index] = (seat, refined)
         return self.matching_moves(self.commanded, fixture, items)
@@ -836,7 +871,7 @@ class FastenerPolicy(Policy):
         return self.index >= len(self.moves) and (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
-            or self.bolt_retry is not None or self.matching_survey is not None or self.large_bore_scan is not None
+            or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.tray_backgrounds is not None
         )
 
@@ -857,7 +892,7 @@ class FastenerPolicy(Policy):
         self.bore_stage = None
         self.bolt_retry = None
         self.matching_survey = None
-        self.large_bore_scan = None
+        self.matching_source_scan = None
         self.washer_retry_pending = False
         self.tray_backgrounds = None
         if obs["step"] != 0:
@@ -894,8 +929,8 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.bore_stage is not None:
             self.moves = self.resume_bore_stage(obs)
             self.index = 0
-        if self.index >= len(self.moves) and self.large_bore_scan is not None:
-            self.moves = self.resume_large_bore_scan(obs)
+        if self.index >= len(self.moves) and self.matching_source_scan is not None:
+            self.moves = self.resume_matching_source_scan(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.matching_survey is not None:
             self.moves = self.resume_matching_survey(obs)
@@ -979,7 +1014,7 @@ class FastenerPolicy(Policy):
             self.bore_stage = None
             self.bolt_retry = None
             self.matching_survey = None
-            self.large_bore_scan = None
+            self.matching_source_scan = None
             self.washer_retry_pending = False
             self.tray_backgrounds = None
             return action(delta, self.gripper)
