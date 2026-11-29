@@ -76,7 +76,7 @@ def checked_leg(start, waypoint, fixture, opening=1.):
     return False
 
 
-def estimated_ticks_to_release(start, path):
+def estimated_ticks_to_release(start, path, *, opening=.58):
     q = start.copy()
     total = 0
     for waypoint in path:
@@ -90,6 +90,6 @@ def estimated_ticks_to_release(start, path):
             q += delta
         else:
             return None
-        if waypoint.gripper == .58:
+        if waypoint.gripper == opening:
             return total
-    return None
+    return total if opening is None else None

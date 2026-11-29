@@ -112,6 +112,7 @@ class BoltPickup:
     source: SourcePose
     lift_count: int
     staged: bool
+    retry_stage_at: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -637,7 +638,7 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
 
 
 def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29), (.548, -.26), (.565, -.35)),
-                  verify_fixture=None):
+                  verify_fixture=None, retry_empty_stage=False):
     axis = source.rotation[:, 0]
     initial = frames(q)[5]
     closing = np.cross(axis, UP)
@@ -673,8 +674,10 @@ def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29)
             continue
         if verify_fixture is not None:
             index = first.lift_start
-            pickup = BoltPickup(verify_fixture, source, first.lift_end - index, True)
-            first.moves[index] = replace(first.moves[index], late_retry_pickup=pickup, verify_late_retry=True)
+            pickup = BoltPickup(verify_fixture, source, first.lift_end - index, True,
+                                (x, y) if retry_empty_stage else None)
+            first.moves[index] = replace(first.moves[index], late_retry_pickup=pickup,
+                                         verify_late_retry=not retry_empty_stage)
         heading = np.degrees(atan2(flat_axis[1], flat_axis[0]))
         return first.moves, (flat_center[:2], heading)
     return [], None
@@ -1461,12 +1464,16 @@ class FastenerPolicy(Policy):
             return []
         path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion, check_pickup=True)
         if not path:
-            path, self.staged_bolt = self.stage_fixture_bolt(q, fixture, bolt, observed)
+            retry_empty_stage = (observed["task_id"] == "bolt_and_nut_to_fixture"
+                                 and bolt.mode == "flat_bolt" and bolt.center[1] < -.43)
+            path, self.staged_bolt = self.stage_fixture_bolt(q, fixture, bolt, observed,
+                                                            retry_empty_stage=retry_empty_stage)
         return path
 
-    def stage_fixture_bolt(self, q, fixture, bolt, observed, *, verify=False):
-        verify_fixture = fixture if verify else None
-        path, expected = lay_bolt_flat(q, bolt, self.motion, verify_fixture=verify_fixture)
+    def stage_fixture_bolt(self, q, fixture, bolt, observed, *, verify=False, retry_empty_stage=False):
+        verify_fixture = fixture if verify or retry_empty_stage else None
+        path, expected = lay_bolt_flat(q, bolt, self.motion, verify_fixture=verify_fixture,
+                                       retry_empty_stage=retry_empty_stage)
         if not path:
             return path, expected
         centers = ((.488, -.300), (.525, -.351), (.495, -.352))
@@ -1474,7 +1481,8 @@ class FastenerPolicy(Policy):
         centers = [center for center in centers if fixture_clearance(fixture, center) >= .110]
         alternate = alternate_bolt_setdowns(observed, expected, centers)
         if alternate is not None:
-            return lay_bolt_flat(q, bolt, self.motion, spots=alternate, verify_fixture=verify_fixture)
+            return lay_bolt_flat(q, bolt, self.motion, spots=alternate, verify_fixture=verify_fixture,
+                                 retry_empty_stage=retry_empty_stage)
         return path, expected
 
     def retry_empty_staged_pickup(self, pickup):
@@ -1600,9 +1608,26 @@ class FastenerPolicy(Policy):
         path = build_bore_path(self.commanded, pickup.fixture, source, self.motion,
                                staged=True, retry=True, verify_late_retry=True)
         estimate = estimated_ticks_to_release(self.commanded, path)
-        if (not path or estimate is None or obs["step"] + estimate + 32 >= 1200
-                or not checked_leg(self.commanded, path[0], pickup.fixture)):
+        if (path and estimate is not None and obs["step"] + estimate + 32 < 1200
+                and checked_leg(self.commanded, path[0], pickup.fixture)):
+            return path
+        if pickup.retry_stage_at is None or obs["step"] >= 540:
             return []
+        path, expected = lay_bolt_flat(self.commanded, source, self.motion, spots=(pickup.retry_stage_at,),
+                                       verify_fixture=pickup.fixture)
+        if not path or not checked_leg(self.commanded, path[0], pickup.fixture):
+            return []
+        from .fixture_vision import part_transform
+        center, yaw = expected
+        position, rotation = part_transform("flat_bolt", np.r_[center, np.deg2rad(yaw)], pickup.fixture, .010)
+        staged = SourcePose(position, rotation, "flat_bolt", 0.)
+        nominal = build_bore_path(HOME, pickup.fixture, staged, self.motion, staged=True, check_pickup=True)
+        staging_ticks = estimated_ticks_to_release(self.commanded, path, opening=None)
+        placement_ticks = estimated_ticks_to_release(HOME, nominal)
+        if (staging_ticks is None or placement_ticks is None
+                or obs["step"] + staging_ticks + placement_ticks + 65 >= 1200):
+            return []
+        self.staged_bolt = expected
         return path
 
     def recover_edge_nut(self, obs, release):
@@ -1879,7 +1904,13 @@ class FastenerPolicy(Policy):
         target = self.moves[self.index]
         if target.late_retry_pickup is not None:
             aperture = obs["proprio"]["gripper"]
-            if target.verify_late_retry:
+            pickup = target.late_retry_pickup
+            if pickup.retry_stage_at is not None:
+                if aperture < .105 and obs["step"] < 480:
+                    self.prepare_late_empty_retry(pickup)
+                    if self.late_retry_survey is not None:
+                        self.staged_bolt = None
+            elif target.verify_late_retry:
                 if not .105 < aperture < .185:
                     self.staged_bolt = None
                     lift = self.late_retry_lift(target.late_retry_pickup)
