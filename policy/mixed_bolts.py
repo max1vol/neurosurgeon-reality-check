@@ -10,6 +10,7 @@ from . import fasteners as arm
 from .fixture_vision import SourcePose, fit_part
 from .goal_vision import (SeatModel, bolt_fit_view_count, coarse_bolt_source, locate_surveyed_bolt,
                           observed_scene, seat_evidence, source_masks)
+from .late_empty_retry import checked_leg
 from .tray_pair import (MODELS, TrayPairScan, close_confirmation, competing_size_error, fit_near, focus,
                         place, steel_silhouettes, tray_slot_scores)
 from .tray_nut import tray_goal_masks
@@ -18,6 +19,10 @@ from .vision import decode, wrist_camera, fixture_transform
 TRAY_CLAUSE = re.compile(r"(?:put|place|move|set|lay) (?:the )?m(16|24|30) bolt (?:flat )?(?:in|into|inside) (?:the )?tray")
 BORE_CLAUSE = re.compile(r"(?:put|place|move|set|seat|insert) (?:the )?m(16|24|30) bolt (?:in|into) "
                          r"(?:(?:its|the|a) )?(?:matching )?(?:m(16|24|30) )?(?:hole|bore)")
+SINGLE_TRAY_CLAUSE = re.compile(
+    r"(?:put|place|move|set|lay) (?:the )?m(?P<size>16(?:\s*[x×]\s*50)?|24(?:\s*[x×]\s*70)?) bolt"
+    r"(?: flat)? (?:in|into|inside|to) (?:the )?tray\.?"
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,11 @@ def requested_bolts(instruction):
     bore_size = int(bore_clause[2]) if bore_clause[2] is not None else bolt_size
     model = MODELS[bolt_size] if tray_size != bolt_size and bolt_size == bore_size else None
     return tray_size, model
+
+
+def requested_single_tray_bolt(instruction):
+    match = SINGLE_TRAY_CLAUSE.fullmatch(" ".join(instruction.lower().split()))
+    return int(match["size"][:2]) if match else None
 
 
 def tray_match(fixture, views, size, minimum, *, parked=False):
@@ -120,6 +130,43 @@ def parked_confirmed(source, model, masks, fixture):
     return (source is not None and source.error < 4.1
             and bolt_fit_view_count(source, model, masks) >= 2
             and competing_size_error(model.size, masks, fixture, source, .047, .039) >= source.error + .40)
+
+
+def begin_single_tray_bolt(q, obs, size, motion):
+    fixture, views = observed_scene(obs)
+    if fixture is None or not tray_match(fixture, views, size, .52):
+        return [], None
+    model = MODELS[size]
+    masks = source_masks(views)
+    source = fit_source(model, masks, fixture)
+    if source is None:
+        source = coarse_bolt_source(model, masks, fixture, ())
+    if (source is None or source.mode != "flat_bolt"
+            or arm.fixture_clearance(fixture, source.center[:2]) < (.085 if size == 16 else .105)):
+        return [], None
+    if parked_confirmed(source, model, masks, fixture):
+        return place(q, fixture, size, source, arm.TRAY, motion), None
+    moves = focus(q, source.center)
+    if not moves or not checked_leg(q, moves[0], fixture):
+        return [], None
+    return moves, TrayPairScan(fixture, (size,), None, expected=source.center)
+
+
+def finish_single_tray_bolt(q, obs, scan, motion):
+    size, = scan.order
+    source, observed, viewpoint = close_confirmation(obs, size, scan)
+    if source is None:
+        if scan.oblique:
+            return [], None
+        moves = focus(q, scan.expected, oblique=True)
+        if not moves or not checked_leg(q, moves[0], scan.fixture):
+            return [], None
+        return moves, replace(scan, oblique=True, observation=observed, viewpoint=viewpoint)
+    restore = park(q)
+    if not restore or not checked_leg(q, restore[0], scan.fixture):
+        return [], None
+    moves = place(arm.HOME, scan.fixture, size, source, arm.TRAY, motion)
+    return (restore + moves, None) if moves else ([], None)
 
 
 def opposing_size_evidence(tray, bore, seat, fixture, masks):
@@ -209,8 +256,6 @@ def survey_bore(q, state):
 
 
 def retarget_large_bore(q, obs, state, views):
-    from .late_empty_retry import checked_leg
-
     if (state.tray_size != 24 or state.seat.size != 30 or state.angle != 0
             or state.confirmed_bore is not None or len(views) != 3 or obs["step"] >= 680
             or obs["proprio"]["gripper"] < .93):

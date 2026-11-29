@@ -27,7 +27,7 @@ INTENT = re.compile(
 @dataclass(frozen=True)
 class TrayPairScan:
     fixture: np.ndarray
-    order: tuple[int, int]
+    order: tuple[int, ...]
     first_center: np.ndarray | None
     expected: np.ndarray | None = None
     oblique: bool = False

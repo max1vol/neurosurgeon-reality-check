@@ -768,6 +768,13 @@ class FastenerPolicy(Policy):
             moves, self.tray_pair_scan = begin_tray_pair(self.commanded, obs, self.motion)
             return moves
         if "tray" in instruction:
+            named_size = mixed_bolts.requested_single_tray_bolt(instruction)
+            if named_size is not None:
+                if initial_right is not None:
+                    return []
+                moves, self.named_tray_bolt = mixed_bolts.begin_single_tray_bolt(
+                    self.commanded, obs, named_size, self.motion)
+                return moves
             roles = mixed_bolts.requested_bolts(instruction)
             if roles is not None:
                 tray_size, seat = roles
@@ -1940,7 +1947,7 @@ class FastenerPolicy(Policy):
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
             or self.tray_nut_search is not None or self.standing_tray_scan is not None
             or self.tray_pair_scan is not None or self.mixed_bolt_bore is not None or self.mixed_nuts is not None
-            or self.washer_stack_scan is not None or self.mixed_tray is not None
+            or self.washer_stack_scan is not None or self.mixed_tray is not None or self.named_tray_bolt is not None
         )
 
     def start(self, obs):
@@ -1975,6 +1982,7 @@ class FastenerPolicy(Policy):
         self.standing_tray_scan = None
         self.tray_pair_scan = None
         self.mixed_bolt_bore = None
+        self.named_tray_bolt = None
         self.mixed_nuts = None
         self.mixed_tray = None
         self.washer_stack_scan = None
@@ -2030,6 +2038,10 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves) and self.mixed_bolt_bore is not None:
             self.moves, self.mixed_bolt_bore = mixed_bolts.finish(self, obs, self.mixed_bolt_bore)
+            self.index = 0
+        if self.index >= len(self.moves) and self.named_tray_bolt is not None:
+            self.moves, self.named_tray_bolt = mixed_bolts.finish_single_tray_bolt(
+                self.commanded, obs, self.named_tray_bolt, self.motion)
             self.index = 0
         if self.index >= len(self.moves) and self.tray_pair_scan is not None:
             self.moves, self.tray_pair_scan = finish_tray_pair(self.commanded, obs, self.tray_pair_scan, self.motion)
@@ -2199,6 +2211,7 @@ class FastenerPolicy(Policy):
             self.standing_tray_scan = None
             self.tray_pair_scan = None
             self.mixed_bolt_bore = None
+            self.named_tray_bolt = None
             self.mixed_nuts = None
             self.mixed_tray = None
             self.washer_stack_scan = None
