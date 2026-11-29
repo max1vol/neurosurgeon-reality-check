@@ -1117,9 +1117,12 @@ class FastenerPolicy(Policy):
             return []
         items = requested_skills(obs["instruction"], parts)
         part = items[0][2] if len(items) == 1 and items[0][0] == "washer" else None
+        confirmed_table = False
         if obs.get("task_id") == "bolt_to_tray":
             center = locate_table_washer(obs)
-            if center is not None and (part is None or np.linalg.norm(part.center[:2] - center) > .007):
+            confirmed_table = (part is not None and center is not None
+                               and np.linalg.norm(part.center[:2] - center) <= .007)
+            if center is not None and not confirmed_table:
                 axis = np.array([.013, 1., 0.]) if part is None else part.axis
                 part = Part(np.r_[center, TABLE + .003], axis, .060, .060, TABLE, TABLE + .006, 0.)
             elif part is not None and obs["step"] < 520 and fixture_clearance(fixture, part.center[:2]) > .105:
@@ -1152,8 +1155,11 @@ class FastenerPolicy(Policy):
             # The open jaw span can overlap the block before the fingers close.
             if distance < .082 * abs(opening @ normal) + .016:
                 wall_opening = turn @ [-normal[1], normal[0], 0.]
+        # A confirmed circular washer has no useful silhouette heading on open table.
+        # Grasp it at the tray release yaw, so the wrist can keep that angle throughout.
+        align_washer = confirmed_table and distance >= .105 and wall_opening is None
         try:
-            return build_skill(self.commanded, fixture, item, self.motion, align_washer=False,
+            return build_skill(self.commanded, fixture, item, self.motion, align_washer=align_washer,
                                wall_opening=wall_opening)
         except ValueError:
             return []
