@@ -1798,6 +1798,37 @@ class FastenerPolicy(Policy):
                                and obs["step"] < 760 and pickup.source.mode == "flat_bolt"
                                and pickup.source.error < 2.0 and fixture_clearance(pickup.fixture, center) >= .075):
             return self.survey_staged_retry(obs, replace(retry, high_views=()), -pi / 3)
+        if (obs["task_id"] == "bolt_and_nut_to_fixture" and pickup.staged and retry.opposite_end
+                and use_opposite and retry.parked_images is not None and obs["step"] < 800
+                and pickup.source.mode == "flat_bolt" and center[1] > -.425
+                and self.gripper == 1. and obs["proprio"]["gripper"] >= .93
+                and np.max(np.abs(self.commanded - obs["proprio"]["joint_pos"])) < .025):
+            from .late_empty_retry import (checked_leg, confirmed_staged_heading, estimated_ticks_to_release,
+                                           upright_staged_retry)
+
+            source = confirmed_staged_heading(obs, retry.parked_images, pickup.source, pickup.fixture)
+            if source is not None:
+                movement = center - source.center[:2]
+                along = movement @ direction[:2]
+                if .005 < along < .020 and np.linalg.norm(movement - along * direction[:2]) < .010:
+                    checked = upright_staged_retry(self.commanded, source, pickup.fixture,
+                                                  self.motion["bolt_to_fixture"], step=obs["step"])
+                    if checked:
+                        return checked
+                    follow = build_bore_path(self.commanded, pickup.fixture, source, self.motion,
+                                             staged=True, retry=True, verify_late_retry=True)
+                    ticks = estimated_ticks_to_release(self.commanded, follow) if follow else None
+                    if (ticks is not None and obs["step"] + ticks + 32 < 1200
+                            and checked_leg(self.commanded, follow[0], pickup.fixture)):
+                        start, opening = self.commanded, self.gripper
+                        for move in follow:
+                            if move.gripper == .58:
+                                return follow
+                            if pickup_crosses_fixture(start, move.q, max(opening, move.gripper),
+                                                      pickup.fixture, check_home=True):
+                                break
+                            start, opening = move.q, move.gripper
+                    return []
         if missing_source or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055:
             return []
         if (obs["task_id"] == "bolt_and_nut_to_fixture" and pickup.staged and not retry.opposite_end
