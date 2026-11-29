@@ -17,7 +17,7 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate
                           locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
                           paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
-from . import mixed_bolts, mixed_nuts
+from . import mixed_bolts, mixed_nuts, mixed_tray
 from .mixed_goals import (confirm_mixed_bore, fit_mixed_bolt_survey, fit_reversed_mixed_bolt,
                           identify_mixed_washer_bore)
 from .nut_yaw import held_nut_yaw
@@ -751,6 +751,12 @@ class FastenerPolicy(Policy):
                 return []
             moves, self.washer_stack_scan = washer_stack.begin(self.commanded, obs, self.motion["bolt_to_tray"])
             return moves
+        shared_tray_size = mixed_tray.requested(instruction) if "tray" in instruction and "washer" in instruction else None
+        if shared_tray_size is not None:
+            if initial_right is not None:
+                return []
+            moves, self.mixed_tray = mixed_tray.begin(self.commanded, obs, shared_tray_size, self.motion)
+            return moves
         if "tray" in instruction and requested_pair(instruction):
             if initial_right is not None:
                 return []
@@ -898,6 +904,8 @@ class FastenerPolicy(Policy):
     def park_after_empty_washer(self, fixture):
         if self.mixed_bore is not None:
             self.mixed_bore = replace(self.mixed_bore, washer_empty=True)
+        if self.mixed_tray is not None:
+            self.mixed_tray = replace(self.mixed_tray, washer_empty=True)
         if pickup_crosses_fixture(self.commanded, HOME, 1., fixture):
             return
         builder = PathBuilder(self.commanded)
@@ -1920,7 +1928,7 @@ class FastenerPolicy(Policy):
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
             or self.tray_nut_search is not None or self.standing_tray_scan is not None
             or self.tray_pair_scan is not None or self.mixed_bolt_bore is not None or self.mixed_nuts is not None
-            or self.washer_stack_scan is not None
+            or self.washer_stack_scan is not None or self.mixed_tray is not None
         )
 
     def start(self, obs):
@@ -1956,6 +1964,7 @@ class FastenerPolicy(Policy):
         self.tray_pair_scan = None
         self.mixed_bolt_bore = None
         self.mixed_nuts = None
+        self.mixed_tray = None
         self.washer_stack_scan = None
         if obs["step"] != 0:
             return
@@ -1997,6 +2006,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.washer_stack_scan is not None:
             self.moves, self.washer_stack_scan = washer_stack.finish(
                 self.commanded, obs, self.washer_stack_scan, self.motion["bolt_to_tray"])
+            self.index = 0
+        if self.index >= len(self.moves) and self.mixed_tray is not None:
+            self.moves, self.mixed_tray = mixed_tray.finish(self.commanded, obs, self.mixed_tray, self.motion)
             self.index = 0
         if self.index >= len(self.moves) and self.mixed_nuts is not None:
             self.moves, self.mixed_nuts = mixed_nuts.finish(self, obs, self.mixed_nuts)
@@ -2174,6 +2186,7 @@ class FastenerPolicy(Policy):
             self.tray_pair_scan = None
             self.mixed_bolt_bore = None
             self.mixed_nuts = None
+            self.mixed_tray = None
             self.washer_stack_scan = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
