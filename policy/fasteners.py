@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 import json
 from math import atan2, pi
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -889,11 +890,22 @@ class FastenerPolicy(Policy):
             break
         if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
                 and items[1][1].error >= 2.8):
+            if (items[0][0].size == 16 and items[1][0].size == 24
+                    and not re.search(r"\b(?:first|then|before|after)\b", obs["instruction"], re.IGNORECASE)):
+                raw_medium = locate_staged_part(obs, items[1][0], None)
+                small_center = items[0][1].center
+                if (raw_medium is not None and raw_medium.error < 3.0
+                        and np.linalg.norm(raw_medium.center[:2] - small_center[:2]) < .045):
+                    center = (small_center + raw_medium.center) / 2
+                    scan = centered_survey(self.commanded, center, .27, ([.49, -.49], [.81, -.04]))
+                    if scan:
+                        self.matching_pair_scan = (fixture, items, center, obs["images"].copy())
+                        return scan
             # Once the first bolt leaves the pickup area, its silhouette
             # cannot be reused by the fit for the second bolt.
             moves = self.matching_moves(self.commanded, fixture, items[:1])
             if moves:
-                self.matching_survey = (fixture, items[1])
+                self.matching_survey = (fixture, items[1], False)
             return moves
         return self.matching_moves(self.commanded, fixture, items, solo_washer=len(items) == 1)
 
@@ -935,11 +947,35 @@ class FastenerPolicy(Policy):
             del items[index]
         return self.matching_moves(self.commanded, fixture, items)
 
+    def resume_matching_pair_scan(self, obs):
+        fixture, items, center, parked = self.matching_pair_scan
+        self.matching_pair_scan = None
+        (small, _), (medium, _) = items
+        small_close = locate_surveyed_bolt(obs, fixture, small, center)
+        medium_close = locate_surveyed_bolt(obs, fixture, medium, center)
+        reassigned = False
+        if (medium_close is not None and medium_close.error < 3.45
+                and fixture_clearance(fixture, medium_close.center[:2]) >= .065
+                and (small_close is None or medium_close.error + .65 < small_close.error)):
+            source = locate_staged_part(dict(obs, images=parked), small, None,
+                                        exclude=(medium_close.center,))
+            if (source is not None and source.error < 4.35
+                    and fixture_clearance(fixture, source.center[:2]) >= .065):
+                items = [(medium, medium_close), (small, source)]
+                reassigned = True
+        moves = self.matching_moves(HOME, fixture, items[:1])
+        if moves:
+            self.matching_survey = (fixture, items[1], reassigned)
+        else:
+            moves = self.matching_moves(HOME, fixture, items)
+        return [Waypoint(HOME, 1., 5, .21)] + moves
+
     def resume_matching_survey(self, obs):
-        fixture, (seat, source) = self.matching_survey
+        fixture, (seat, source), require_clearance = self.matching_survey
         self.matching_survey = None
         refreshed = locate_staged_part(obs, seat, None)
-        if refreshed is not None and refreshed.error < source.error:
+        if (refreshed is not None and refreshed.error < source.error
+                and (not require_clearance or fixture_clearance(fixture, refreshed.center[:2]) >= .065)):
             source = refreshed
         return self.matching_moves(self.commanded, fixture, [(seat, source)])
 
@@ -1228,7 +1264,7 @@ class FastenerPolicy(Policy):
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
             or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
-            or self.matching_polarity_scan is not None
+            or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
         )
 
@@ -1252,6 +1288,7 @@ class FastenerPolicy(Policy):
         self.matching_survey = None
         self.matching_source_scan = None
         self.matching_polarity_scan = None
+        self.matching_pair_scan = None
         self.washer_retry_pending = False
         self.washer_scan = None
         self.mixed_bore = None
@@ -1295,6 +1332,9 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves) and self.matching_polarity_scan is not None:
             self.moves = self.resume_matching_polarity_scan(obs)
+            self.index = 0
+        if self.index >= len(self.moves) and self.matching_pair_scan is not None:
+            self.moves = self.resume_matching_pair_scan(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.matching_survey is not None:
             self.moves = self.resume_matching_survey(obs)
@@ -1393,6 +1433,7 @@ class FastenerPolicy(Policy):
             self.matching_survey = None
             self.matching_source_scan = None
             self.matching_polarity_scan = None
+            self.matching_pair_scan = None
             self.washer_retry_pending = False
             self.washer_scan = None
             self.mixed_bore = None

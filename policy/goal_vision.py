@@ -106,11 +106,12 @@ def clear_nut_setdowns(obs, centers):
     return clear
 
 
-def locate_staged_part(obs, model, expected):
+def locate_staged_part(obs, model, expected, *, exclude=()):
     fixture, views = observed_scene(obs)
     if fixture is None:
         return None
-    return fit_part(model.kind, source_masks(views), fixture, staged=expected, geometry=model.geometry)
+    return fit_part(model.kind, source_masks(views), fixture, staged=expected,
+                    geometry=model.geometry, exclude=exclude)
 
 
 def surveyed_bolt_view(obs):
