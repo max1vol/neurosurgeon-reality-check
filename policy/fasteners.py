@@ -279,13 +279,46 @@ def fixture_clearance(fixture, xy):
     return np.linalg.norm(local - block, axis=-1)
 
 
-def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1., preopen=None):
+def pickup_crosses_fixture(start, end, opening, fixture):
+    if np.max(np.abs(start - HOME)) < .01:
+        return False
+    span = .032 + .055 * opening
+    pads = np.array([(x, y, z) for x in (-.018, 0., .018) for y in (-span, span)
+                     for z in (.105, .141)])
+    for fraction in np.linspace(0., 1., 15):
+        palm, grip = frames(start + fraction * (end - start))[4:]
+        projected = palm + pads @ grip.T
+        low = projected[:, 2] < BLOCK_TOP + .010
+        if np.any(fixture_clearance(fixture, projected[low, :2]) < .014):
+            return True
+    return False
+
+
+def clear_pickup_waypoint(start, hover, opening, fixture, pick):
+    palm, grip = frames(start)[4:]
+    for fraction in (.65, .85, 1.):
+        xy = (1. - fraction) * palm[:2] + fraction * pick[:2]
+        via = solve(start, np.r_[xy, max(.132, palm[2])], grip)
+        if (via is not None and not pickup_crosses_fixture(start, via, opening, fixture)
+                and not pickup_crosses_fixture(via, hover, opening, fixture)
+                and all(safe(via + t * (hover - via)) for t in np.linspace(0, 1, 9))):
+            return via
+    raise ValueError("no clearance to the bolt pickup")
+
+
+def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=True, approach_open=1.,
+             preopen=None, *, pickup_fixture=None):
     builder = PathBuilder(q)
     above = pick + [.0, .0, .077]
     transit_height = max(.132, release[2] + .055, above[2])
     source_clear = np.array([*pick[:2], transit_height])
     goal_clear = np.array([*release[:2], transit_height])
-    builder.pose(above, grip_rot, approach_open, speed)
+    hover = solve(q, above, grip_rot)
+    if (pickup_fixture is not None and hover is not None
+            and pickup_crosses_fixture(q, hover, approach_open, pickup_fixture)):
+        via = clear_pickup_waypoint(q, hover, approach_open, pickup_fixture, pick)
+        builder.target(via, approach_open, 0, speed)
+    builder.target(hover, approach_open, 0, speed)
     builder.line(pick, grip_rot, approach_open, .105)
     builder.target(builder.q, 0., dwell, speed)
     builder.lift_start = len(builder.moves)
@@ -538,7 +571,8 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                 release = destination - depth * drop[:, 2]
                 try:
                     path = transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
-                                    .58, .22, approach_open=approach_open)
+                                    .58, .22, approach_open=approach_open,
+                                    pickup_fixture=fixture if check_pickup and not staged else None)
                 except ValueError:
                     continue
                 if check_pickup:
