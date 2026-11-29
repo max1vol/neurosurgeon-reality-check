@@ -17,7 +17,7 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate
                           locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
                           paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
-from . import mixed_bolts
+from . import mixed_bolts, mixed_nuts
 from .mixed_goals import (confirm_mixed_bore, fit_mixed_bolt_survey, fit_reversed_mixed_bolt,
                           identify_mixed_washer_bore)
 from .nut_yaw import held_nut_yaw
@@ -730,6 +730,10 @@ class FastenerPolicy(Policy):
                 if initial_right is not None or seat is None:
                     return []
                 moves, self.mixed_bolt_bore = mixed_bolts.begin(self.commanded, obs, tray_size, seat, self.motion)
+                return moves
+        if initial_right is None and "tray" in instruction and mixed_nuts.requested(instruction):
+            recognized, moves, self.mixed_nuts = mixed_nuts.begin(self, obs)
+            if recognized:
                 return moves
         nut_size = requested_tray_nut(instruction) if "nut" in instruction and "tray" in instruction else None
         if nut_size is not None:
@@ -1717,7 +1721,7 @@ class FastenerPolicy(Policy):
             or self.matching_size_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
             or self.tray_nut_search is not None or self.standing_tray_scan is not None
-            or self.tray_pair_scan is not None or self.mixed_bolt_bore is not None
+            or self.tray_pair_scan is not None or self.mixed_bolt_bore is not None or self.mixed_nuts is not None
         )
 
     def start(self, obs):
@@ -1752,6 +1756,7 @@ class FastenerPolicy(Policy):
         self.standing_tray_scan = None
         self.tray_pair_scan = None
         self.mixed_bolt_bore = None
+        self.mixed_nuts = None
         if obs["step"] != 0:
             return
         from .head_down_tray import begin, specified_size
@@ -1788,6 +1793,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.standing_tray_scan is not None:
             from .head_down_tray import finish
             self.moves, self.standing_tray_scan = finish(self.commanded, obs, self.standing_tray_scan, self.motion)
+            self.index = 0
+        if self.index >= len(self.moves) and self.mixed_nuts is not None:
+            self.moves, self.mixed_nuts = mixed_nuts.finish(self, obs, self.mixed_nuts)
             self.index = 0
         if self.index >= len(self.moves) and self.mixed_bolt_bore is not None:
             self.moves, self.mixed_bolt_bore = mixed_bolts.finish(self, obs, self.mixed_bolt_bore)
@@ -1949,6 +1957,7 @@ class FastenerPolicy(Policy):
             self.standing_tray_scan = None
             self.tray_pair_scan = None
             self.mixed_bolt_bore = None
+            self.mixed_nuts = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
