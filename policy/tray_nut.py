@@ -209,9 +209,13 @@ def parked_m36_rival(source, fixture, masks, views):
     if (competing_m36_in_mask(fixture, expected, masks)
             or competing_m36_in_mask(fixture, expected, darker_nut_masks(views))):
         return True
-    bright = [(camera, silhouettes(neutral_foreground(frame) & (np.mean(frame, axis=2) > 102)))
-              for camera, frame, _ in views]
-    if competing_m36_in_mask(fixture, expected, bright):
+    neutral, bright = [], []
+    for camera, frame, _ in views:
+        contrast = neutral_foreground(frame)
+        gray = np.mean(frame, axis=2)
+        neutral.append((camera, silhouettes(contrast & (gray > 88))))
+        bright.append((camera, silhouettes(contrast & (gray > 102))))
+    if competing_m36_in_mask(fixture, expected, neutral) or competing_m36_in_mask(fixture, expected, bright):
         return True
     return clipped_m36_at(source, clipped_nut_views(masks[1:]))
 
