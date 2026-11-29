@@ -17,8 +17,8 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
-from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm_tray_nut, identify_tray_nut,
-                       requested_tray_nut)
+from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm_staged_flat_nut, confirm_tray_nut,
+                       identify_tray_nut, requested_tray_nut)
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
 from .vision import Part, fixture_transform, locate, wrist_camera
 
@@ -51,6 +51,7 @@ class NutStage:
     remaining: list["Waypoint"]
     parked_images: dict[str, str] | None = None
     park_before_rescan: "Waypoint | None" = None
+    inspection_fallback: "tuple[float, list[Waypoint]] | None" = None
 
 
 @dataclass(frozen=True)
@@ -944,7 +945,8 @@ class FastenerPolicy(Policy):
                 return scan
             break
         if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
-                and items[1][1].error >= 2.8):
+                and items[1][1].error >= 2.8
+                and not (items[1][0].size == 24 and items[1][1].mode == "survey_only")):
             if (items[0][0].size == 16 and items[1][0].size == 24
                     and not re.search(r"\b(?:first|then|before|after)\b", obs["instruction"], re.IGNORECASE)):
                 raw_medium = locate_staged_part(obs, items[1][0], None)
@@ -975,6 +977,18 @@ class FastenerPolicy(Policy):
             refined = locate_surveyed_bolt(obs, fixture, seat, source.center)
         if coarse and refined is not None and refined.error >= 4.35:
             refined = None
+        if coarse and seat.kind == "bolt" and seat.size == 24 and refined is not None:
+            smaller = locate_surveyed_bolt(obs, fixture, M16_BORE_MODEL, source.center)
+            if (refined.error >= 3.85 or fixture_clearance(fixture, refined.center[:2]) < .065
+                    or (smaller is not None and refined.error + .60 >= smaller.error)):
+                refined = None
+        if refined is None and coarse and seat.kind == "bolt" and seat.size == 24 and view == 0:
+            # Look across the shaft when the straight-on view cannot resolve its size.
+            scan = centered_survey(self.commanded, source.center, .27,
+                                   ([.49, -.52], [.81, -.04]), yaw=-pi / 3)
+            if scan:
+                self.matching_source_scan = (fixture, items, index, 1)
+                return scan
         if seat.kind == "nut" and refined is not None:
             # A contradictory view must fit better than the original pose.
             displaced = np.linalg.norm(refined.center[:2] - source.center[:2]) > .055
@@ -1291,6 +1305,14 @@ class FastenerPolicy(Policy):
     def resume_nut_stage(self, obs):
         stage = self.nut_stage
         self.nut_stage = None
+        if stage.inspection_fallback is not None:
+            prior_error, fallback = stage.inspection_fallback
+            nut = confirm_staged_flat_nut(obs, stage.fixture, M30_POCKET_MODEL, stage.center, prior_error)
+            if nut is not None:
+                moves = build_nut_path(self.commanded, stage.fixture, nut, self.motion["nut_to_fixture"])
+                if moves:
+                    return moves + stage.remaining
+            return fallback
         if stage.park_before_rescan is not None:
             nut = confirm_flat_nut_from_fixed_views(obs, stage.fixture, M30_POCKET_MODEL, stage.center)
             if nut is not None:
@@ -1305,6 +1327,20 @@ class FastenerPolicy(Policy):
         if nut is not None and np.linalg.norm(nut.center[:2] - stage.center) < .055:
             moves = build_nut_path(self.commanded, stage.fixture, nut, self.motion["nut_to_fixture"])
         if moves:
+            if (stage.parked_images is None and nut.error >= 3.15 and nut.center[0] > .82
+                    and np.linalg.norm(nut.center[:2] - stage.center) > .009 and obs["step"] < 780):
+                # The parked wrist view can crop a nut staged near the far edge.
+                expected = np.r_[stage.center, TABLE + M30_POCKET_MODEL.geometry.heights["flat_nut"]]
+                survey = centered_survey(self.commanded, expected, .255, ([.72, -.44], [.83, -.14]))
+                if survey:
+                    restore = PathBuilder(survey[-1].q)
+                    try:
+                        restore.target(self.commanded.copy(), 1., 5, .21)
+                    except ValueError:
+                        return moves + stage.remaining
+                    fallback = restore.moves + moves + stage.remaining
+                    self.nut_stage = replace(stage, inspection_fallback=(nut.error, fallback))
+                    return survey
             return moves + stage.remaining
         if stage.parked_images is None:
             height = .255

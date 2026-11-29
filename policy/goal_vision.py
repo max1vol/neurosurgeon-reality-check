@@ -198,8 +198,8 @@ def coarse_nut_source(model, masks, fixture):
     return None
 
 
-def coarse_long_bolt_source(model, masks, fixture, claimed):
-    # A long part can split into highlights in one camera but still have a
+def coarse_bolt_source(model, masks, fixture, claimed):
+    # A bolt can split into highlights in one camera but still have a
     # corroborated center. Use this estimate only to aim the wrist.
     height = TABLE + model.geometry.heights["flat_bolt"]
     local_rotation = z_rotation(fixture[2])[:2, :2]
@@ -251,6 +251,8 @@ def locate_matching_seats(obs):
         f"{kind}s" in instruction for kind in ("bolt", "nut", "washer")
     )
     count = 2 if multiple else 1
+    unordered_pair = (count == 2 and set(kinds) == {"bolt"}
+                      and not re.search(r"\b(?:first|then|before|after|last)\b", instruction))
     masks = source_masks(views)
     if count > 1 and len(set(kinds)) > 1:
         candidates = [next((item for item in supports if item[1].kind == kind), None)
@@ -265,12 +267,13 @@ def locate_matching_seats(obs):
                 and (source is None or source.error >= 4.75)):
             source = coarse_nut_source(model, masks, fixture) or source
         confirm_long_bolt = model.kind == "bolt" and model.size == 30 and evidence >= .55
-        if source is not None or confirm_long_bolt:
-            candidates.append((evidence, model, source, confirm_long_bolt))
+        confirm_medium_bolt = unordered_pair and model.size == 24 and evidence >= .55
+        if source is not None or confirm_long_bolt or confirm_medium_bolt:
+            candidates.append((evidence, model, source, confirm_long_bolt, confirm_medium_bolt))
     if count > 1:
         candidates.sort(key=lambda item: item[2].error if item[2] is not None else float("inf"))
     actions = []
-    for evidence, model, source, confirm_long_bolt in candidates:
+    for evidence, model, source, confirm_long_bolt, confirm_medium_bolt in candidates:
         if len(actions) == count:
             break
         claimed = [previous.center for _, previous in actions]
@@ -278,10 +281,14 @@ def locate_matching_seats(obs):
             source = fit_part(model.kind, masks, fixture, geometry=model.geometry, exclude=claimed)
         fit_limit = 4.75 if evidence >= .55 else 3.6
         if confirm_long_bolt and (source is None or source.error >= 3.2):
-            rough = coarse_long_bolt_source(model, masks, fixture, claimed)
+            rough = coarse_bolt_source(model, masks, fixture, claimed)
             if rough is not None and (source is None or source.error >= fit_limit
                                       or np.linalg.norm(source.center[:2] - rough.center[:2]) > .055):
                 source = rough
+        if (confirm_medium_bolt and len(actions) == 1 and actions[0][0].size == 16
+                and (source is None or source.error >= fit_limit)):
+            # Use the parked overlap only to aim a close view after the M16 placement.
+            source = coarse_bolt_source(model, masks, fixture, claimed)
         if source is not None and (source.mode == "survey_only" or source.error < fit_limit):
             actions.append((model, source))
     # The goal ranks candidate seats by visual evidence. Preserve an explicit

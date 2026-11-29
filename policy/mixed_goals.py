@@ -46,6 +46,10 @@ def washer_bore_clause(instruction):
 
 
 def tray_has_washer(fixture, views):
+    return match_tray_washer(fixture, views) or match_tray_washer(fixture, views, bridge_gaps=True)
+
+
+def match_tray_washer(fixture, views, *, bridge_gaps=False):
     grid = fixture_transform(TRAY_VOLUME, fixture)
     center = fixture_transform(np.array([-.0735, 0., TABLE + .0065]), fixture)
     disc = WASHER_GEOMETRY.vertices + center
@@ -56,8 +60,11 @@ def tray_has_washer(fixture, views):
     for camera, current, goal in views:
         difference = np.mean(np.abs(current.astype(np.int16) - goal), axis=2)
         metal = (~cyan(goal)) & (np.mean(goal, axis=2) > 47) & (np.ptp(goal, axis=2) < 26)
-        target = cv2.morphologyEx((metal & (difference > 19) & cyan(current)).astype(np.uint8),
-                                  cv2.MORPH_OPEN, kernel)
+        target = (metal & (difference > 19) & cyan(current)).astype(np.uint8)
+        if bridge_gaps:
+            # Connect small gaps in a patchy ring before removing isolated pixels.
+            target = cv2.morphologyEx(target, cv2.MORPH_CLOSE, kernel)
+        target = cv2.morphologyEx(target, cv2.MORPH_OPEN, kernel)
         votes += mask_at(target, camera.project(grid))
         body, hole = (np.zeros(target.shape, dtype=np.uint8) for _ in range(2))
         for points, mask in ((disc, body), (bore, hole)):
@@ -71,7 +78,18 @@ def tray_has_washer(fixture, views):
     if visible_rims < 2 or not open_bore:
         return False
     labels, count = ndimage.label(votes >= 2, structure=ADJACENT)
-    return count > 0 and np.max(np.bincount(labels.ravel())[1:]) >= 128
+    if not count:
+        return False
+    sizes = np.bincount(labels.ravel())
+    largest = np.argmax(sizes[1:]) + 1
+    if sizes[largest] < 128:
+        return False
+    if bridge_gaps:
+        # A tall nut can also leave a cyan opening. The additional ring evidence
+        # must have the compact, low two-view volume of a flat washer.
+        height = TRAY_VOLUME[..., 2][labels == largest]
+        return sizes[largest] <= 1000 and np.median(height) <= TABLE + .0185
+    return True
 
 
 def corroborated_m16(source, views, *, minimum=2):

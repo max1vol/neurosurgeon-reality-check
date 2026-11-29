@@ -106,6 +106,17 @@ def confirm_flat_nut_from_fixed_views(obs, fixture, model, center):
     return source if len(errors) >= 2 and errors[1] < 4.3 else None
 
 
+def confirm_staged_flat_nut(obs, fixture, model, center, prior_error):
+    predicted = np.r_[center, TABLE + model.geometry.heights["flat_nut"]]
+    source = locate_surveyed_nut(obs, fixture, model, predicted, coarse=True)
+    if (source is None or source.mode != "flat_nut" or source.error >= 3.60
+            or source.error + .35 >= prior_error or np.linalg.norm(source.center[:2] - center) >= .040):
+        return None
+    _, views = observed_scene(obs)
+    errors = nut_silhouette_errors(source, model, source_masks(views[1:]))
+    return source if errors and errors[0] < 4.3 else None
+
+
 def identify_tray_nut(obs, requested_size, tray):
     fixture, views = observed_scene(obs)
     if fixture is None:
