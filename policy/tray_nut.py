@@ -30,6 +30,8 @@ class TrayNutSearch:
     close_view: bool = False
     confirm_size: bool = False
     clipped_views: tuple[tuple[Camera, Silhouette], ...] = ()
+    two_wrist: bool = False
+    first_viewpoint: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,9 @@ def identify_tray_nut(obs, requested_size, tray):
         clipped = clipped_nut_source(model, masks[1:], views[-1])
         if clipped is not None:
             return fixture, model, clipped, True
+        aimed = one_fixed_m30(fixture, model, masks[1:])
+        if aimed is not None:
+            return fixture, model, aimed, True
     return None
 
 
@@ -402,6 +407,36 @@ def clipped_nut_source(model, masks, right_view):
     return ClippedNutSource(source.center, source.rotation, source.mode, source.error, views)
 
 
+def one_fixed_m30(fixture, model, masks):
+    # The left silhouette can aim a survey when the right projection is mostly below the image.
+    if [len(shapes) for _, shapes in masks] != [1, 0]:
+        return None
+    source = fit_part("nut", masks[:1], fixture, geometry=model.geometry)
+    if (source is None or source.mode != "flat_nut" or source.error >= 4.25
+            or not right_nut_survey_bounds(source.center)):
+        return None
+    vertices = model.geometry.vertices @ source.rotation.T + source.center
+    rows = masks[1][0].project(vertices)[:, 1]
+    if rows.min() < IMAGE_RECT[:, 1].max() - 8 or rows.max() < IMAGE_RECT[:, 1].max() + 21:
+        return None
+    return replace(source, mode="survey_two_wrist")
+
+
+def confirm_two_wrist_nut(obs, search):
+    observations = list(nut_wrist_candidates(obs, search, NUT_MODELS))
+    accepted = []
+    for model, source in observations:
+        if (model.size != search.model.size or source.error >= 3.30
+                or np.linalg.norm(source.center[:2] - search.center[:2]) >= .024):
+            continue
+        if any(rival.size != model.size and alternate.error < source.error + .48
+               and np.linalg.norm(alternate.center[:2] - source.center[:2]) < .025
+               for rival, alternate in observations):
+            continue
+        accepted.append(source)
+    return min(accepted, key=lambda source: source.error, default=None)
+
+
 def confirm_clipped_nut(obs, search):
     observations = list(nut_wrist_candidates(obs, search, NUT_MODELS))
     accepted = []
@@ -461,6 +496,8 @@ def fit_m36_wrist_nut(obs, search, fixed):
 
 
 def confirm_tray_nut(obs, search):
+    if search.two_wrist:
+        return confirm_two_wrist_nut(obs, search)
     if search.clipped_views:
         return confirm_clipped_nut(obs, search)
     fixture, views = observed_scene(obs)

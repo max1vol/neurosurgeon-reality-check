@@ -912,6 +912,13 @@ class FastenerPolicy(Policy):
         if assignment is None:
             return []
         fixture, model, source, require_fixed = assignment
+        if source.mode == "survey_two_wrist":
+            if fixture_clearance(fixture, source.center[:2]) < .115:
+                return []
+            view = centered_survey(self.commanded, source.center, .251, ([.45, -.51], [.88, -.04]))
+            if view:
+                self.tray_nut_search = TrayNutSearch(fixture, model, source.center, two_wrist=True)
+            return view
         if source.mode == "survey_clipped":
             if fixture_clearance(fixture, source.center[:2]) < .105:
                 return []
@@ -960,6 +967,8 @@ class FastenerPolicy(Policy):
         self.tray_nut_search = None
         source = confirm_tray_nut(obs, search)
         if source is not None:
+            if search.two_wrist:
+                return self.resume_two_wrist_nut(obs, search, source)
             return self.move_tray_nut(search.fixture, search.model, source)
         if search.model.size != 36 or not search.flattened or search.close_view or obs["step"] >= 690:
             return []
@@ -968,6 +977,20 @@ class FastenerPolicy(Policy):
         view = centered_survey(self.commanded, center, .268, ([.45, -.51], [.84, -.04]))
         if view:
             self.tray_nut_search = replace(search, center=center, close_view=True)
+        return view
+
+    def resume_two_wrist_nut(self, obs, search, source):
+        if fixture_clearance(search.fixture, source.center[:2]) < .105:
+            return []
+        camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+        if search.first_viewpoint is not None:
+            if (np.linalg.norm(camera.origin - search.first_viewpoint) >= .055
+                    and np.linalg.norm(source.center[:2] - search.center[:2]) < .015):
+                return self.move_tray_nut(search.fixture, search.model, source)
+            return []
+        view = centered_survey(self.commanded, source.center, .241, ([.45, -.51], [.88, -.04]), yaw=-pi / 2)
+        if view:
+            self.tray_nut_search = replace(search, center=source.center, first_viewpoint=camera.origin)
         return view
 
     def retry_perched_bolt(self, obs):
