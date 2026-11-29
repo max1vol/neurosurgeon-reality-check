@@ -86,7 +86,7 @@ def source_masks(views):
     return [(camera, silhouettes(changed_pixels(current, goal, 0))) for camera, current, goal in views]
 
 
-def bolt_fit_view_count(source, model, masks):
+def bolt_fit_view_count(source, model, masks, *, residual_limit=4.2):
     vertices = model.geometry.vertices @ source.rotation.T + source.center
     votes = 0
     for camera, shapes in masks:
@@ -94,25 +94,37 @@ def bolt_fit_view_count(source, model, masks):
         support = (pixels @ DIRECTIONS.T).max(axis=0)
         center = (pixels.min(axis=0) + pixels.max(axis=0)) * .5
         votes += any(np.linalg.norm(shape.center - center) < 13.
-                     and np.mean(np.abs(shape.support - support)) < 4.2 for shape in shapes)
+                     and np.mean(np.abs(shape.support - support)) < residual_limit for shape in shapes)
     return votes
 
 
-def separated_bolt_size_conflict(obs, fixture, items):
+def separated_bolt_survey_angles(obs, fixture, items):
     (small, first), (medium, second) = items
     # The opposing camera yaws below are for a far first site and a near second site.
     if (first.center[1] + .075 > second.center[1]
             or first.mode != "flat_bolt" or second.mode != "flat_bolt" or second.error < 2.8
             or np.linalg.norm(first.center[:2] - second.center[:2]) < .090):
-        return False
+        return None
     _, views = observed_scene(obs)
     masks = source_masks(views)
     if not masks or bolt_fit_view_count(second, medium, masks) != 1:
-        return False
-    alternate = fit_part("bolt", masks, fixture, geometry=small.geometry, exclude=(first.center,))
-    return (alternate is not None and alternate.error < 3.4
-            and np.linalg.norm(alternate.center[:2] - second.center[:2]) < .040
-            and bolt_fit_view_count(alternate, small, masks) >= 2)
+        return None
+    alternate_small = fit_part("bolt", masks, fixture, geometry=small.geometry, exclude=(first.center,))
+    if alternate_small is None:
+        return None
+    small_shift = np.linalg.norm(alternate_small.center[:2] - second.center[:2])
+    small_votes = bolt_fit_view_count(alternate_small, small, masks)
+    if alternate_small.error < 3.4 and small_shift < .040 and small_votes >= 2:
+        return (-60, -80, 60, 40)
+    if alternate_small.error >= 4.25 or small_shift >= .055 or small_votes < 1:
+        return None
+    alternate_medium = fit_part("bolt", masks, fixture, geometry=medium.geometry, exclude=(second.center,))
+    # A weak small-bolt fit needs independent support for the larger bolt at the other site.
+    if (alternate_medium is not None and alternate_medium.error < 4.7
+            and np.linalg.norm(alternate_medium.center[:2] - first.center[:2]) < .025
+            and bolt_fit_view_count(alternate_medium, medium, masks, residual_limit=4.85) >= 2):
+        return (-95, -110, 60, 80)
+    return None
 
 
 def clear_nut_setdowns(obs, centers):

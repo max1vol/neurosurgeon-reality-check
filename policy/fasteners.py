@@ -13,8 +13,9 @@ from scipy.spatial.transform import Rotation, Slerp
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate_bolt_setdowns,
-                          clear_nut_setdowns, coarse_bolt_source, locate_matching_seats, locate_staged_part, locate_surveyed_bolt,
-                          locate_surveyed_nut, observed_scene, opposite_bolt_fit, separated_bolt_size_conflict, source_masks)
+                          clear_nut_setdowns, coarse_bolt_source, locate_matching_seats, locate_staged_part,
+                          locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
+                          separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
@@ -69,6 +70,7 @@ class BoreStage:
 class BoltSizeScan:
     fixture: np.ndarray
     items: list[tuple[SeatModel, SourcePose]]
+    angles: tuple[int, int, int, int]
     view: int = 0
     confirmed: tuple[SourcePose, ...] = ()
 
@@ -78,7 +80,7 @@ class BoltSizeScan:
 
     @property
     def yaw(self):
-        return (-60, -80, 60, 40)[self.view] * pi / 180
+        return self.angles[self.view] * pi / 180
 
 
 @dataclass(frozen=True)
@@ -1015,9 +1017,10 @@ class FastenerPolicy(Policy):
             if (items[0][0].size == 16 and items[1][0].size == 24
                     and not re.search(r"\b(?:first|then|before|after)\b", obs["instruction"], re.IGNORECASE)):
                 if (not re.search(r"\blast\b", obs["instruction"], re.IGNORECASE)
-                        and separated_bolt_size_conflict(obs, fixture, items)
                         and all(fixture_clearance(fixture, source.center[:2]) >= .065 for _, source in items)):
-                    return self.scan_bolt_sizes(BoltSizeScan(fixture, items))
+                    angles = separated_bolt_survey_angles(obs, fixture, items)
+                    if angles is not None:
+                        return self.scan_bolt_sizes(BoltSizeScan(fixture, items, angles))
                 raw_medium = locate_staged_part(obs, items[1][0], None)
                 small_center = items[0][1].center
                 if (raw_medium is not None and raw_medium.error < 3.0
