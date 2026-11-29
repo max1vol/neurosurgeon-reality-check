@@ -4,7 +4,7 @@ This schema-v3 policy uses the public UR12e and Robotiq 2F-140 cell. It compares
 
 The fixture controller lays a nut flat with the closed gripper when it has room beside the fixture, then takes another camera reading before picking it up. Where its view or clearance is limited, it grasps and turns the nut directly. The measured gripper opening tells it whether to align the nut by its flats or corners immediately before release. It sets leaning bolts down on their side and takes another camera reading before insertion, using a narrower gripper opening for the pickup and a second survey when the parked views miss the staged bolt. It can relocate a far bolt when its direct insertion path exceeds the arm envelope.
 
-For the tray, the controller adjusts bolt release tilt and height using the observed pose. It carries washers closer to the tray to shorten the descent while keeping clearance above the fixture.
+For the tray, the controller adjusts bolt release tilt and height using the observed pose. It picks washers at their release angle and carries them closer to the tray to shorten the descent while keeping clearance above the fixture.
 
 Matching-seat instructions also use the goal photos to identify the receiving hole or pocket. The policy then fits the corresponding public-kit part dimensions to the source images. This covers additional bolt and nut sizes and placing a washer over a hole. The controller leaves an unconfirmed target alone.
 

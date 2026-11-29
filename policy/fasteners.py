@@ -143,6 +143,9 @@ def build_skill(q, fixture, item, priors, approach_tilt=0.):
     axis = axis_orientation(part, kind)
     initial = frames(q)[5]
     opening = np.array([-axis[1], axis[0], 0.])
+    if kind == "washer":
+        # A round washer can be picked at its release angle.
+        opening = np.array([-np.sin(fixture[2]), np.cos(fixture[2]), 0.])
     if kind == "bolt" and abs(axis[2]) > .70:
         opening = np.array([-np.sin(fixture[2]), np.cos(fixture[2]), 0.])
     if np.linalg.norm(opening) < .22:
@@ -506,7 +509,7 @@ class FastenerPolicy(Policy):
                 elif kind == "bolt" and abs(part.axis[2]) > .60:
                     # A slightly leaning estimate needs more rotation to land
                     # along the tray. Leave more vertical room for that turn.
-                    tilts = (.87, .55, .70, 0.) if .92 < abs(part.axis[2]) < .978 else (.55, .70, 0.)
+                    tilts = (.87, .55, .70, 0.) if .905 < abs(part.axis[2]) < .978 else (.55, .70, 0.)
                 else:
                     tilts = (0.,)
                 for tilt in tilts:
