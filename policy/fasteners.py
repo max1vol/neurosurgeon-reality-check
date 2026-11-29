@@ -734,8 +734,9 @@ class FastenerPolicy(Policy):
                     return []
                 moves, self.mixed_bolt_bore = mixed_bolts.begin(self.commanded, obs, tray_size, seat, self.motion)
                 return moves
-        if initial_right is None and "tray" in instruction and mixed_nuts.requested(instruction):
-            recognized, moves, self.mixed_nuts = mixed_nuts.begin(self, obs)
+        mixed_nut_seat = mixed_nuts.requested(instruction) if "tray" in instruction else None
+        if initial_right is None and mixed_nut_seat is not None:
+            recognized, moves, self.mixed_nuts = mixed_nuts.begin(self, obs, mixed_nut_seat)
             if recognized:
                 return moves
         nut_size = requested_tray_nut(instruction) if "nut" in instruction and "tray" in instruction else None
