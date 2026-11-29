@@ -1,6 +1,6 @@
 """Place two explicitly named flat bolts into their RGB-confirmed tray slots."""
 from dataclasses import dataclass, replace
-from math import pi
+from math import pi, sqrt
 import re
 
 import numpy as np
@@ -42,8 +42,8 @@ def requested_pair(instruction):
                 and {match["first"][1:3], match["second"][1:3]} == {"16", "24"})
 
 
-def tray_slot_scores(fixture, views, slot):
-    colors = tray_goal_masks(fixture, views, slot)
+def tray_slot_scores(fixture, views, slot, *, half_extent=.045):
+    colors = tray_goal_masks(fixture, views, slot, half_extent=half_extent)
     yaw = z_rotation(fixture[2] + pi / 2)
     scores = {}
     for size, model in MODELS.items():
@@ -221,9 +221,10 @@ def clear_small_pickup(q, fixture, moves):
 
 
 def place(q, fixture, size, source, slot, motion):
-    geometry = MODELS[size].geometry.vertices
+    model = MODELS[size]
+    geometry = model.geometry.vertices
     heights = (geometry @ source.rotation.T)[:, 2] + source.center[2]
-    part = Part(source.center, source.rotation[:, 0], .024 if size == 16 else .036,
+    part = Part(source.center, source.rotation[:, 0], model.radius * sqrt(3),
                 np.ptp(geometry[:, 0]), heights.min(), heights.max(), 1.)
     near_fixture = size == 16 and arm.fixture_clearance(fixture, source.center[:2]) < .105
     if near_fixture:

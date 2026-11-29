@@ -1,4 +1,4 @@
-"""Place a named M16 in the tray before a separate named M24 or M30 bore bolt."""
+"""Place separate named bolts in the tray and a matching bore."""
 from dataclasses import dataclass, replace
 from math import pi
 import re
@@ -13,15 +13,16 @@ from .tray_pair import (MODELS, TrayPairScan, close_confirmation, competing_size
                         place, tray_slot_scores)
 from .vision import decode
 
-TRAY_CLAUSE = re.compile(r"(?:put|place|move|set|lay) (?:the )?m16 bolt (?:flat )?(?:in|into|inside) (?:the )?tray")
-BORE_CLAUSE = re.compile(r"(?:put|place|move|set|seat|insert) (?:the )?m(24|30) bolt (?:in|into) "
-                         r"(?:(?:its|the|a) )?(?:matching )?(?:m(?:24|30) )?(?:hole|bore)")
+TRAY_CLAUSE = re.compile(r"(?:put|place|move|set|lay) (?:the )?m(16|24|30) bolt (?:flat )?(?:in|into|inside) (?:the )?tray")
+BORE_CLAUSE = re.compile(r"(?:put|place|move|set|seat|insert) (?:the )?m(16|24|30) bolt (?:in|into) "
+                         r"(?:(?:its|the|a) )?(?:matching )?(?:m(16|24|30) )?(?:hole|bore)")
 
 
 @dataclass(frozen=True)
 class MixedBoltBore:
     fixture: np.ndarray
     seat: SeatModel
+    tray_size: int
     tray: np.ndarray
     bore: np.ndarray
     background: dict[str, str]
@@ -33,20 +34,34 @@ class MixedBoltBore:
     confirmed_bore: SourcePose | None = None
 
 
-def requested_bore(instruction):
+def requested_bolts(instruction):
     clauses = [" ".join(clause.split()) for clause in re.split(r"[,;.]|\b(?:and|then)\b", instruction.lower())
                if clause.strip()]
-    if len(clauses) != 2 or TRAY_CLAUSE.fullmatch(clauses[0]) is None:
+    if len(clauses) != 2:
         return None
-    match = BORE_CLAUSE.fullmatch(clauses[1])
-    if match is None or len(set(re.findall(r"\bm(?:24|30)\b", clauses[1]))) != 1:
+    tray_clause = TRAY_CLAUSE.fullmatch(clauses[0])
+    bore_clause = BORE_CLAUSE.fullmatch(clauses[1])
+    if tray_clause is None or bore_clause is None:
         return None
-    return MODELS[int(match[1])]
+    tray_size, bolt_size = int(tray_clause[1]), int(bore_clause[1])
+    bore_size = int(bore_clause[2]) if bore_clause[2] is not None else bolt_size
+    model = MODELS[bolt_size] if tray_size != bolt_size and bolt_size == bore_size else None
+    return tray_size, model
 
 
-def tray_match(fixture, views, minimum):
-    scores = tray_slot_scores(fixture, views, arm.TRAY)
-    return scores[16] >= minimum and scores[16] - max(scores[24], scores[30]) >= .085
+def tray_match(fixture, views, size, minimum):
+    # The centered M30 extends beyond the visual crop used for short bolts.
+    scores = tray_slot_scores(fixture, views, arm.TRAY, half_extent=.067 if size == 30 else .045)
+    competing = max(score for other, score in scores.items() if other != size)
+    return scores[size] >= minimum and scores[size] - competing >= .085
+
+
+def matching_bore_goal(fixture, views, seat, strict):
+    score = seat_evidence(seat, fixture, views)
+    if score < .60:
+        return False
+    return not strict or all(score >= seat_evidence(other, fixture, views) + .15
+                             for other in MODELS.values() if other.size != seat.size)
 
 
 def separated(a, b):
@@ -84,12 +99,13 @@ def opposing_size_evidence(tray, bore, seat, fixture, masks):
         supported_at(model, tray.center) for model in (seat, MODELS[24]))
 
 
-def begin(q, obs, seat, motion):
+def begin(q, obs, tray_size, seat, motion):
     fixture, views = observed_scene(obs)
-    if fixture is None or not tray_match(fixture, views, .52) or seat_evidence(seat, fixture, views) < .60:
-        return False, [], None
+    if (fixture is None or not tray_match(fixture, views, tray_size, .52)
+            or not matching_bore_goal(fixture, views, seat, strict=tray_size != 16)):
+        return [], None
     masks = source_masks(views)
-    tray_model = MODELS[16]
+    tray_model = MODELS[tray_size]
     tray = fit_source(tray_model, masks, fixture)
     bore = fit_source(seat, masks, fixture)
     tray_confirmed = parked_confirmed(tray, tray_model, masks, fixture)
@@ -104,16 +120,17 @@ def begin(q, obs, seat, motion):
     if tray is None and bore is not None:
         tray = coarse_bolt_source(tray_model, masks, fixture, (bore.center,))
     if (tray is None or bore is None or not separated(tray.center, bore.center)
-            or min(arm.fixture_clearance(fixture, item.center[:2]) for item in (tray, bore)) < .065):
-        return True, [], None
-    state = MixedBoltBore(fixture, seat, tray.center, bore.center, obs["images"].copy(), "tray_placed")
+            or arm.fixture_clearance(fixture, tray.center[:2]) < (.065 if tray_size == 16 else .105)
+            or arm.fixture_clearance(fixture, bore.center[:2]) < .065):
+        return [], None
+    state = MixedBoltBore(fixture, seat, tray_size, tray.center, bore.center, obs["images"].copy(), "tray_placed")
     if tray_confirmed:
-        moves = place(q, fixture, 16, tray, arm.TRAY, motion)
-        return True, moves, state if moves else None
+        moves = place(q, fixture, tray_size, tray, arm.TRAY, motion)
+        return moves, state if moves else None
     moves = focus(q, tray.center)
-    scan = TrayPairScan(fixture, (16, seat.size), bore.center, expected=tray.center)
-    swap = opposing_size_evidence(tray, bore, seat, fixture, masks)
-    return True, moves, replace(state, phase="tray_scan", scan=scan, possible_swap=swap) if moves else None
+    scan = TrayPairScan(fixture, (tray_size, seat.size), bore.center, expected=tray.center)
+    swap = tray_size == 16 and opposing_size_evidence(tray, bore, seat, fixture, masks)
+    return moves, replace(state, phase="tray_scan", scan=scan, possible_swap=swap) if moves else None
 
 
 def park(q):
@@ -129,7 +146,7 @@ def wrist_bore(obs, state):
     source = locate_surveyed_bolt(obs, state.fixture, state.seat, state.bore)
     if (state.confirmed_bore is not None and (source is None or source.error >= 3.85
                                             or not agrees_with_confirmed_bore(source, state))):
-        scan = TrayPairScan(state.fixture, (16, state.seat.size), state.tray, expected=state.bore)
+        scan = TrayPairScan(state.fixture, (state.tray_size, state.seat.size), state.tray, expected=state.bore)
         confirmed, observed, _ = close_confirmation(obs, state.seat.size, scan)
         source = confirmed or observed
     if (source is None or not agrees_with_confirmed_bore(source, state)
@@ -188,7 +205,7 @@ def finish(policy, obs, state):
     if obs["step"] >= 800:
         return [], None
     if state.phase in ("tray_scan", "swapped_tray_scan"):
-        source, observed, viewpoint = close_confirmation(obs, 16, state.scan)
+        source, observed, viewpoint = close_confirmation(obs, state.tray_size, state.scan)
         if state.phase == "swapped_tray_scan":
             source = source or observed
             if not state.scan.oblique:
@@ -210,13 +227,13 @@ def finish(policy, obs, state):
         restore = park(q)
         if not restore:
             return [], None
-        moves = place(arm.HOME, state.fixture, 16, source, arm.TRAY, policy.motion)
+        moves = place(arm.HOME, state.fixture, state.tray_size, source, arm.TRAY, policy.motion)
         return (restore + moves, replace(state, tray=source.center, phase="tray_placed", observed=None)) if moves else ([], None)
     _, views = observed_scene(obs)
     if state.phase == "tray_placed":
         tray_views = [(camera, decode(state.background[name]), current)
                       for name, (camera, current, _) in zip(("wrist", "left", "right"), views)]
-        if not tray_match(state.fixture, tray_views, .38):
+        if not tray_match(state.fixture, tray_views, state.tray_size, .38):
             return [], None
         masks = source_masks(views)
         source = fit_source(state.seat, masks, state.fixture, (state.tray,))

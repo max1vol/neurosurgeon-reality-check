@@ -45,9 +45,9 @@ def projected_mask(camera, points, shape):
     return mask.astype(bool)
 
 
-def tray_goal_masks(fixture, views, tray):
+def tray_goal_masks(fixture, views, tray, *, half_extent=.045):
     center = fixture_transform(np.r_[tray, TABLE], fixture)
-    volume = center + np.array([(x, y, z) for x in (-.045, .045) for y in (-.045, .045)
+    volume = center + np.array([(x, y, z) for x in (-half_extent, half_extent) for y in (-half_extent, half_extent)
                                 for z in (.002, .050)])
     masks = []
     for camera, current, goal in views:

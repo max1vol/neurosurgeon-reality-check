@@ -723,12 +723,14 @@ class FastenerPolicy(Policy):
                 return []
             moves, self.tray_pair_scan = begin_tray_pair(self.commanded, obs, self.motion)
             return moves
-        if initial_right is None and "tray" in instruction:
-            seat = mixed_bolts.requested_bore(instruction)
-            if seat is not None:
-                recognized, moves, self.mixed_bolt_bore = mixed_bolts.begin(self.commanded, obs, seat, self.motion)
-                if recognized:
-                    return moves
+        if "tray" in instruction:
+            roles = mixed_bolts.requested_bolts(instruction)
+            if roles is not None:
+                tray_size, seat = roles
+                if initial_right is not None or seat is None:
+                    return []
+                moves, self.mixed_bolt_bore = mixed_bolts.begin(self.commanded, obs, tray_size, seat, self.motion)
+                return moves
         nut_size = requested_tray_nut(instruction) if "nut" in instruction and "tray" in instruction else None
         if nut_size is not None:
             return self.plan_tray_nut(obs, nut_size) if initial_right is None else []
