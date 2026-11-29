@@ -15,7 +15,7 @@ from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate_bolt_setdowns,
                           clear_nut_setdowns, coarse_bolt_source, locate_matching_seats, locate_staged_part,
                           locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
-                          separated_bolt_survey_angles, source_masks)
+                          paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
@@ -81,6 +81,16 @@ class BoltSizeScan:
     @property
     def yaw(self):
         return self.angles[self.view] * pi / 180
+
+
+@dataclass(frozen=True)
+class MatchingSourceScan:
+    fixture: np.ndarray
+    items: list[tuple[SeatModel, SourcePose]]
+    index: int
+    view: int = 0
+    far_point: np.ndarray | None = None
+    confirmed: SourcePose | None = None
 
 
 @dataclass(frozen=True)
@@ -1014,7 +1024,10 @@ class FastenerPolicy(Policy):
                 continue
             scan = centered_survey(self.commanded, source.center, .27, ([.49, -.49], [.81, -.04]))
             if scan:
-                self.matching_source_scan = (fixture, items, index, 0)
+                far_point = paired_long_bolt_survey_point(obs, fixture, items) if survey_bolt else None
+                if far_point is not None and fixture_clearance(fixture, far_point[:2]) < .065:
+                    far_point = None
+                self.matching_source_scan = MatchingSourceScan(fixture, items, index, far_point=far_point)
                 return scan
             break
         if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
@@ -1098,8 +1111,11 @@ class FastenerPolicy(Policy):
         return park.moves + self.matching_moves(HOME, state.fixture, items)
 
     def resume_matching_source_scan(self, obs):
-        fixture, items, index, view = self.matching_source_scan
+        state = self.matching_source_scan
         self.matching_source_scan = None
+        fixture, items, index, view = state.fixture, state.items, state.index, state.view
+        if state.far_point is not None and view > 0:
+            return self.resume_far_long_bolt(obs, state)
         seat, source = items[index]
         coarse = source.mode == "survey_only"
         if seat.kind == "nut":
@@ -1108,6 +1124,12 @@ class FastenerPolicy(Policy):
             refined = locate_surveyed_bolt(obs, fixture, seat, source.center)
         if coarse and refined is not None and refined.error >= 4.35:
             refined = None
+        if refined is None and state.far_point is not None:
+            scan = centered_survey(self.commanded, state.far_point, .27,
+                                   ([.49, -.52], [.81, -.04]), yaw=-pi / 3)
+            if scan:
+                self.matching_source_scan = replace(state, view=1)
+                return scan
         if coarse and seat.kind == "bolt" and seat.size == 24 and refined is not None:
             smaller = locate_surveyed_bolt(obs, fixture, M16_BORE_MODEL, source.center)
             if (refined.error >= 3.85 or fixture_clearance(fixture, refined.center[:2]) < .065
@@ -1118,7 +1140,7 @@ class FastenerPolicy(Policy):
             scan = centered_survey(self.commanded, source.center, .27,
                                    ([.49, -.52], [.81, -.04]), yaw=-pi / 3)
             if scan:
-                self.matching_source_scan = (fixture, items, index, 1)
+                self.matching_source_scan = replace(state, view=1)
                 return scan
         if seat.kind == "nut" and refined is not None:
             # A contradictory view must fit better than the original pose.
@@ -1139,13 +1161,52 @@ class FastenerPolicy(Policy):
                 scan = centered_survey(self.commanded, source.center, .27,
                                        ([.49, -.49], [.81, -.04]), yaw=-pi / 3)
             if scan:
-                self.matching_source_scan = (fixture, items, index, view + 1)
+                self.matching_source_scan = replace(state, view=view + 1)
                 return scan
         if refined is not None:
             items[index] = (seat, refined)
         elif coarse:
             del items[index]
         return self.matching_moves(self.commanded, fixture, items)
+
+    def resume_far_long_bolt(self, obs, state):
+        seat, source = state.items[state.index]
+        other_seat, other = state.items[1 - state.index]
+        candidate = locate_surveyed_bolt(obs, state.fixture, seat, state.far_point)
+        smaller = locate_surveyed_bolt(obs, state.fixture, other_seat, state.far_point)
+        if (candidate is not None and (candidate.error >= 3.85
+                or fixture_clearance(state.fixture, candidate.center[:2]) < .065
+                or np.linalg.norm(candidate.center[:2] - other.center[:2]) < .090
+                or (smaller is not None and candidate.error + .60 >= smaller.error))):
+            candidate = None
+        if candidate is None and state.view == 1 and source.mode == "survey_only":
+            # A bolt viewed end-on can blend into the table shadow.
+            scan = centered_survey(self.commanded, state.far_point, .27,
+                                   ([.49, -.52], [.81, -.04]), yaw=-19 * pi / 36)
+            if scan:
+                self.matching_source_scan = replace(state, view=3)
+                return scan
+        if candidate is not None and state.view in (1, 3):
+            yaw = -4 * pi / 9 if state.view == 1 else -11 * pi / 18
+            scan = centered_survey(self.commanded, state.far_point, .27,
+                                   ([.49, -.52], [.81, -.04]), yaw=yaw)
+            if scan:
+                self.matching_source_scan = replace(state, view=state.view + 1, confirmed=candidate)
+                return scan
+        previous = state.confirmed
+        items = state.items.copy()
+        if (candidate is not None and previous is not None
+                and np.linalg.norm(candidate.center[:2] - previous.center[:2]) < .018
+                and candidate.rotation[:, 0] @ previous.rotation[:, 0] >= .94):
+            items[state.index] = (seat, min((candidate, previous), key=lambda pose: pose.error))
+        else:
+            del items[state.index]
+        park = PathBuilder(self.commanded)
+        try:
+            park.target(HOME, 1., 5, .21)
+        except ValueError:
+            return []
+        return park.moves + self.matching_moves(HOME, state.fixture, items)
 
     def resume_matching_pair_scan(self, obs):
         fixture, items, center, parked = self.matching_pair_scan
@@ -1207,7 +1268,7 @@ class FastenerPolicy(Policy):
                     scan = centered_survey(q, source.center, .27, ([.49, min_y], [.81, -.04]),
                                            yaw=bolt_survey_yaw)
                     if scan:
-                        self.matching_source_scan = (fixture, items[index:], 0, 0)
+                        self.matching_source_scan = MatchingSourceScan(fixture, items[index:], 0)
                         return moves + scan
                 continue
             if (moves and items[index - 1][0].kind == "nut" and items[index - 1][0].size == 36

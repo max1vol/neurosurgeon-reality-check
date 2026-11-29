@@ -306,6 +306,28 @@ def coarse_bolt_source(model, masks, fixture, claimed):
     return None
 
 
+def paired_long_bolt_survey_point(obs, fixture, items):
+    if len(items) != 2 or {(seat.kind, seat.size) for seat, _ in items} != {("bolt", 24), ("bolt", 30)}:
+        return None
+    (medium, other), (long, source) = sorted(items, key=lambda item: item[0].size)
+    if other.mode != "flat_bolt" or other.error >= 3.8:
+        return None
+    _, views = observed_scene(obs)
+    masks = source_masks(views)
+    if bolt_fit_view_count(other, medium, masks) < 2:
+        return None
+    if source.mode == "survey_only":
+        point = source.center
+    else:
+        if bolt_fit_view_count(source, long, masks) > 1:
+            return None
+        alternate = coarse_bolt_source(long, masks, fixture, (other.center,))
+        if alternate is None or np.linalg.norm(alternate.center[:2] - source.center[:2]) < .055:
+            return None
+        point = alternate.center
+    return point if point[1] < -.44 and point[1] + .105 < other.center[1] else None
+
+
 def locate_matching_seats(obs):
     instruction = obs["instruction"].lower()
     kinds = re.findall(r"\b(bolt|nut|washer)s?\b", instruction)
