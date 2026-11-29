@@ -7,7 +7,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from .arm import TABLE, z_rotation
-from .fixture_vision import DIRECTIONS, Silhouette, SourcePose, fit_part, silhouettes
+from .fixture_vision import PartGeometry, DIRECTIONS, Silhouette, SourcePose, fit_part, silhouettes
 from .goal_vision import (M30_POCKET_MODEL, SEATS, WASHER_GEOMETRY, SeatModel, coarse_nut_source,
                           locate_surveyed_nut, observed_scene, source_masks)
 from .vision import (IMAGE_RECT, Camera, cyan, decode, fixture_transform, neutral_foreground,
@@ -116,6 +116,23 @@ def confirm_flat_nut_from_fixed_views(obs, fixture, model, center):
         return None
     errors = nut_silhouette_errors(source, model, masks)
     return source if len(errors) >= 2 and errors[1] < 4.3 else None
+
+
+def confirm_edge_nut_after_tip(obs, fixture, model, center):
+    _, views = observed_scene(obs)
+    fixed = source_masks(views[1:])
+    if len(fixed) != 2:
+        return None
+    flat, edge = (
+        fit_part("nut", fixed, fixture, staged=(center, None),
+                 geometry=PartGeometry(model.geometry.vertices, {mode: model.geometry.heights[mode]}))
+        for mode in ("flat_nut", "edge_nut")
+    )
+    if (flat is None or edge is None or edge.error > 2.5 or edge.error + .65 > flat.error
+            or np.linalg.norm(edge.center[:2] - center) > .025):
+        return None
+    errors = nut_silhouette_errors(edge, model, fixed)
+    return edge if len(errors) == 2 and errors[-1] < 2.3 else None
 
 
 def confirm_staged_flat_nut(obs, fixture, model, center, prior_error):

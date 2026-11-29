@@ -1690,6 +1690,16 @@ class FastenerPolicy(Policy):
                 return True
         return False
 
+    def clears_nut_pickup(self, fixture, moves):
+        q, opening = self.commanded, self.gripper
+        for move in moves:
+            if move.nut_release is not None:
+                return True
+            if pickup_crosses_fixture(q, move.q, max(opening, move.gripper), fixture, check_home=True):
+                return False
+            q, opening = move.q, move.gripper
+        return False
+
     def resume_nut_stage(self, obs):
         stage = self.nut_stage
         self.nut_stage = None
@@ -1709,6 +1719,14 @@ class FastenerPolicy(Policy):
                     return moves + stage.remaining
             self.nut_stage = replace(stage, park_before_rescan=None)
             return [stage.park_before_rescan]
+        if (not self.regrasped_edge and stage.parked_images is None and obs["step"] < 550
+                and obs["task_id"] == "bolt_and_nut_to_fixture"):
+            from .tray_nut import confirm_edge_nut_after_tip
+            edge = confirm_edge_nut_after_tip(obs, stage.fixture, M30_POCKET_MODEL, stage.center)
+            if edge is not None and fixture_clearance(stage.fixture, edge.center[:2]) >= .095:
+                moves = build_nut_path(self.commanded, stage.fixture, edge, self.motion["nut_to_fixture"])
+                if moves and self.clears_nut_pickup(stage.fixture, moves):
+                    return moves + stage.remaining
         _, sources = locate_fixture_sources(obs, parked_images=stage.parked_images, staged_nut=stage.center)
         nut = sources.get("nut")
         moves = []
