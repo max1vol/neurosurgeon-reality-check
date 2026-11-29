@@ -725,7 +725,7 @@ class FastenerPolicy(Policy):
         mixed = self.mixed_bore
         self.mixed_bore = None
         source = confirm_mixed_bore(obs, mixed)
-        if source is None:
+        if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
             return []
         return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
 
