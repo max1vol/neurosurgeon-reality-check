@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import SeatModel, locate_matching_seats, locate_staged_part
+from .goal_vision import SeatModel, locate_matching_seats, locate_staged_part, locate_surveyed_bolt
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .vision import fixture_transform, locate, wrist_camera
 
@@ -53,12 +53,27 @@ class BoreStage:
 
 
 @dataclass(frozen=True)
+class BoltPickup:
+    fixture: np.ndarray
+    source: SourcePose
+    lift_count: int
+
+
+@dataclass(frozen=True)
+class BoltRetry:
+    pickup: BoltPickup
+    opposite_end: bool
+    parked_images: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
 class Waypoint:
     q: np.ndarray
     gripper: float
     dwell: int
     speed: float
     nut_release: NutRelease | None = None
+    bolt_pickup: BoltPickup | None = None
 
 
 def action(delta, gripper):
@@ -249,7 +264,9 @@ def transfer(q, pick, grip_rot, release, drop_rot, dwell, opening, speed, park=T
     builder.pose(above, grip_rot, approach_open, speed)
     builder.line(pick, grip_rot, approach_open, .105)
     builder.target(builder.q, 0., dwell, speed)
+    builder.lift_start = len(builder.moves)
     builder.line(source_clear, grip_rot, 0., .16)
+    builder.lift_end = len(builder.moves)
     builder.line(goal_clear, drop_rot, 0., speed)
     builder.release_start = len(builder.moves)
     builder.line(release, drop_rot, 0., .085)
@@ -338,12 +355,17 @@ def tip_nut(q, fixture, source):
     return builder.moves, center
 
 
-def build_washer_seat(q, fixture, source, seat, motion):
+def build_washer_seat(q, fixture, source, seat, motion, *, solo=False):
     grip = yaw_for_opening(z_rotation(fixture[2])[:, 0], frames(q)[5])
     pick = np.r_[source.center[:2], TABLE + .134]
-    release = fixture_transform(np.r_[seat, BLOCK_TOP + .143], fixture)
+    release_height = .132 if solo else .143
+    release = fixture_transform(np.r_[seat, BLOCK_TOP + release_height], fixture)
+    if solo:
+        # Compensate for the offset of a washer held by this grasp.
+        release += (.0025, -.001, 0.)
     try:
-        return transfer(q, pick, grip, release, grip, motion["close_steps"], .78, .22, preopen=.49).moves
+        return transfer(q, pick, grip, release, grip, motion["close_steps"], .78, .22,
+                        preopen=None if solo else .49).moves
     except ValueError:
         return []
 
@@ -383,7 +405,46 @@ def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0]):
     return builder.moves
 
 
-def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050):
+def build_large_bore_path(q, fixture, source, priors, seat):
+    axis = source.rotation[:, 0]
+    turn = rotation_between(axis, UP)
+    pivot = np.cross(axis, UP)
+    pivot /= np.linalg.norm(pivot)
+    base = yaw_for_opening(pivot, frames(q)[5])
+    # Place the long shank in the chamfer before releasing the jaws.
+    destination = fixture_transform(np.r_[seat, BLOCK_TOP + .041], fixture)
+    for tilt in (.87, .96, 1.03, .68, .49, .36):
+        for opening in (base, base @ np.diag([-1., -1., 1.])):
+            grip = Rotation.from_rotvec(-tilt * pivot).as_matrix() @ opening
+            upright = turn @ grip
+            pick = source.center - .007 * axis - .114 * grip[:, 2]
+            floor = TABLE + .002 - FINGERTIP_OFFSET * grip[2, 2] + .0135 * abs(grip[2, 0])
+            if pick[2] < floor:
+                pick -= ((floor - pick[2]) / -grip[2, 2]) * grip[:, 2]
+
+            # Axial rotation keeps the bolt upright while giving the wrist
+            # room to approach the hole from the open side of the fixture.
+            approaches = []
+            for yaw in (0., pi, -pi / 2, pi / 2):
+                drop = z_rotation(yaw) @ upright
+                release = destination - .122 * drop[:, 2]
+                horizontal = drop[:2, 2]
+                release[:2] -= .006 * horizontal / np.linalg.norm(horizontal)
+                cost = abs(yaw) * (.9 / pi) + 5. * np.linalg.norm(release[:2] - [.60, -.14])
+                approaches.append((cost, release, drop))
+            for _, release, drop in sorted(approaches, key=lambda approach: approach[0]):
+                try:
+                    return transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
+                                    .60, .24, approach_open=.82, preopen=.29).moves
+                except ValueError:
+                    continue
+    return []
+
+
+def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050,
+                    *, check_pickup=False, retry=False):
+    if shaft_length > .09:
+        return build_large_bore_path(q, fixture, source, priors, seat)
     axis = source.rotation[:, 0]
     turn = rotation_between(axis, UP)
     pivot = np.cross(axis, UP)
@@ -397,17 +458,24 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
             for tilt in (.49, .68, .36, .87, .96, 1.03):
                 grip = Rotation.from_rotvec(-tilt * pivot).as_matrix() @ opening
                 drop = turn @ grip
-                pick = source.center - .007 * axis - .114 * grip[:, 2]
+                grasp_depth = .119 if retry else .114
+                pick = source.center - .007 * axis - grasp_depth * grip[:, 2]
                 floor = TABLE + .001 - FINGERTIP_OFFSET * grip[2, 2] + .0135 * abs(grip[2, 0])
                 if clear_table and pick[2] < floor:
                     pick -= ((floor - pick[2]) / -grip[2, 2]) * grip[:, 2]
-                depth = .122 if shaft_length > .09 else .127 if shaft_length > .06 else FINGERTIP_OFFSET
+                depth = .127 if shaft_length > .06 else FINGERTIP_OFFSET
                 release = destination - depth * drop[:, 2]
                 try:
-                    return transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
-                                    .58, .22, approach_open=.45 if staged else 1.).moves
+                    approach_open = .41 if retry else .45 if staged else 1.
+                    path = transfer(q, pick, grip, release, drop, priors["bolt_to_fixture"]["close_steps"],
+                                    .58, .22, approach_open=approach_open)
                 except ValueError:
                     continue
+                if check_pickup:
+                    index = path.lift_start
+                    pickup = BoltPickup(fixture, source, path.lift_end - index)
+                    path.moves[index] = replace(path.moves[index], bolt_pickup=pickup)
+                return path.moves
     return []
 
 
@@ -547,6 +615,22 @@ class FastenerPolicy(Policy):
 
     def matching_seat_moves(self, obs):
         fixture, items = locate_matching_seats(obs)
+        for index, (seat, source) in enumerate(items):
+            if seat.kind != "bolt" or seat.size != 30 or source.error < 2.12:
+                continue
+            home, rotation = frames(HOME)[4:]
+            height = .27
+            reference = solve(HOME, np.r_[home[:2], height], rotation)
+            if reference is None:
+                break
+            pixels = np.array([[319.5, 179.5]])
+            center = wrist_camera(reference).on_plane(pixels, source.center[2])[0, :2]
+            xy = np.clip(source.center[:2] + home[:2] - center, [.49, -.49], [.81, -.04])
+            scan = survey_moves(self.commanded, np.r_[xy, height])
+            if scan:
+                self.large_bore_scan = (fixture, items, index)
+                return scan
+            break
         if (len(items) == 2 and items[0][0].kind == items[1][0].kind == "bolt"
                 and items[1][1].error >= 2.8):
             # Once the first bolt leaves the pickup area, its silhouette
@@ -555,6 +639,15 @@ class FastenerPolicy(Policy):
             if moves:
                 self.matching_survey = (fixture, items[1])
             return moves
+        return self.matching_moves(self.commanded, fixture, items, solo_washer=len(items) == 1)
+
+    def resume_large_bore_scan(self, obs):
+        fixture, items, index = self.large_bore_scan
+        self.large_bore_scan = None
+        seat, source = items[index]
+        refined = locate_surveyed_bolt(obs, fixture, seat, source.center)
+        if refined is not None:
+            items[index] = (seat, refined)
         return self.matching_moves(self.commanded, fixture, items)
 
     def resume_matching_survey(self, obs):
@@ -565,14 +658,14 @@ class FastenerPolicy(Policy):
             source = refreshed
         return self.matching_moves(self.commanded, fixture, [(seat, source)])
 
-    def matching_moves(self, start, fixture, items):
+    def matching_moves(self, start, fixture, items, *, solo_washer=False):
         moves = []
         for index, (seat, source) in enumerate(items):
             q = moves[-1].q if moves else start
             if seat.kind == "nut":
                 path = build_nut_path(q, fixture, source, self.motion["nut_to_fixture"], seat=seat.center)
             elif seat.kind == "washer":
-                path = build_washer_seat(q, fixture, source, seat.center, self.motion["bolt_to_tray"])
+                path = build_washer_seat(q, fixture, source, seat.center, self.motion["bolt_to_tray"], solo=solo_washer)
             else:
                 path = build_bore_path(q, fixture, source, self.motion, seat=seat.center, shaft_length=seat.length)
                 if not path:
@@ -624,10 +717,47 @@ class FastenerPolicy(Policy):
     def bolt_moves(self, q, fixture, bolt):
         if bolt is None:
             return []
-        path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion)
+        path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion, check_pickup=True)
         if not path:
             path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion)
         return path
+
+    def retreat_after_missed_pickup(self, pickup, wrong_end):
+        lift = self.moves[self.index:self.index + pickup.lift_count]
+        builder = PathBuilder(lift[-1].q)
+        try:
+            builder.target(HOME, 1., 5, .20)
+        except ValueError:
+            return
+        # Release a bolt pinched by its head while the part is still over its source.
+        release = [Waypoint(self.commanded.copy(), .49, 12, .16)] if wrong_end else []
+        self.moves[self.index:] = release + [replace(point, gripper=.49, bolt_pickup=None) for point in lift] + builder.moves
+        self.bolt_retry = BoltRetry(pickup, wrong_end)
+
+    def retry_bolt_pickup(self, obs):
+        retry = self.bolt_retry
+        self.bolt_retry = None
+        pickup = retry.pickup
+        center = pickup.source.center[:2]
+        direction = pickup.source.rotation[:, 0]
+        heading = atan2(direction[1], direction[0]) * 180 / pi
+        hint = (center, heading + 180 if retry.opposite_end else None)
+        if retry.parked_images is None:
+            height = .255
+            home = frames(HOME)[4]
+            view_z = TABLE + .010 + home[2] - height
+            look_at = wrist_camera().on_plane(np.array([[319.5, 179.5]]), view_z)[0, :2]
+            camera_xy = np.clip(center + home[:2] - look_at, [.52, -.50], [.83, -.12])
+            survey = survey_moves(self.commanded, np.r_[camera_xy, height])
+            if survey:
+                self.bolt_retry = replace(retry, parked_images=obs["images"].copy())
+                return survey
+        _, sources = locate_fixture_sources(obs, hint, parked_images=retry.parked_images)
+        bolt = sources.get("bolt")
+        if (bolt is None or np.linalg.norm(bolt.center[:2] - center) > .060
+                or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055):
+            return []
+        return build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True)
 
     def resume_nut_stage(self, obs):
         stage = self.nut_stage
@@ -658,7 +788,7 @@ class FastenerPolicy(Policy):
         return self.index >= len(self.moves) and (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
-            or self.matching_survey is not None
+            or self.bolt_retry is not None or self.matching_survey is not None or self.large_bore_scan is not None
         )
 
     def start(self, obs):
@@ -676,8 +806,10 @@ class FastenerPolicy(Policy):
         self.fixture_scan = None
         self.nut_stage = None
         self.bore_stage = None
-        self.washer_retry_pending = False
+        self.bolt_retry = None
         self.matching_survey = None
+        self.large_bore_scan = None
+        self.washer_retry_pending = False
         if obs["step"] != 0:
             return
         self.moves = self.plan(obs)
@@ -710,6 +842,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.bore_stage is not None:
             self.moves = self.resume_bore_stage(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.large_bore_scan is not None:
+            self.moves = self.resume_large_bore_scan(obs)
+            self.index = 0
         if self.index >= len(self.moves) and self.matching_survey is not None:
             self.moves = self.resume_matching_survey(obs)
             self.index = 0
@@ -723,7 +858,8 @@ class FastenerPolicy(Policy):
             if staged is None:
                 self.moves = self.fixture_moves(fixture, sources)
             elif "bolt" in sources:
-                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion, staged=True)
+                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
+                                             staged=True, check_pickup=True)
             else:
                 self.moves = []
             self.index = 0
@@ -739,15 +875,25 @@ class FastenerPolicy(Policy):
             self.moves = []
             self.index = 0
             if "bolt" in sources:
-                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion, staged=True)
+                self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
+                                             staged=True, check_pickup=True)
             elif fixture is not None:
                 self.moves = self.survey_fixture(obs, fixture, {}, staged)
         if self.index >= len(self.moves) and self.washer_retry_pending:
             self.moves = self.retry_washer(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.bolt_retry is not None:
+            self.moves = self.retry_bolt_pickup(obs)
+            self.index = 0
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
+        if target.bolt_pickup is not None and obs["step"] < 775:
+            aperture = obs["proprio"]["gripper"]
+            wrong_end = .185 < aperture < .25
+            if aperture < .105 or wrong_end:
+                self.retreat_after_missed_pickup(target.bolt_pickup, wrong_end)
+                target = self.moves[self.index]
         if target.nut_release is not None:
             release = target.nut_release
             aperture = obs["proprio"]["gripper"]
@@ -776,8 +922,10 @@ class FastenerPolicy(Policy):
             self.fixture_scan = None
             self.nut_stage = None
             self.bore_stage = None
-            self.washer_retry_pending = False
+            self.bolt_retry = None
             self.matching_survey = None
+            self.large_bore_scan = None
+            self.washer_retry_pending = False
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta

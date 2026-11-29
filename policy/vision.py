@@ -294,6 +294,9 @@ def locate(obs, initial_right=None, pose_model=None):
             upright = pose_model(bolt_pose_features(flat[0], tripod_flat[0], parts[0]))
             if not upright and flat[0].span > .059:
                 return pose, flat[:1]
+            if not upright and tripod_flat[0].span > .127 and tripod_flat[0].width < .060:
+                # The tripod sees the full silhouette when the wrist only sees a fragment.
+                return pose, tripod_flat[:1]
             if not upright and tripod_flat[0].span < .083 and abs(parts[0].axis[2]) > .60:
                 # The cropped silhouettes can localize a grasp while obscuring the bolt pose.
                 return pose, [replace(parts[0], flat_tray_release=True)]

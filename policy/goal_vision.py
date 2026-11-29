@@ -8,7 +8,7 @@ import numpy as np
 
 from .arm import TABLE, z_rotation
 from .fixture_vision import PartGeometry, fit_part, left_camera, prism, ring, silhouettes
-from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform
+from .vision import calibrate, changed_pixels, cyan, decode, fixture_transform, neutral_foreground, wrist_camera
 
 
 @dataclass(frozen=True)
@@ -89,6 +89,17 @@ def locate_staged_part(obs, model, expected):
     if fixture is None:
         return None
     return fit_part(model.kind, source_masks(views), fixture, staged=expected, geometry=model.geometry)
+
+
+def locate_surveyed_bolt(obs, fixture, model, expected):
+    camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    frame = decode(obs["images"]["wrist"])
+    # Dark shadows near the bolt can join its silhouette in a relative mask.
+    steel = neutral_foreground(frame) & (np.mean(frame, axis=2) > 118)
+    views = [(camera, silhouettes(steel))]
+    source = fit_part("bolt", views, fixture, staged=(expected[:2], None),
+                      survey_camera=camera, geometry=model.geometry)
+    return source if source is not None and np.linalg.norm(source.center[:2] - expected[:2]) <= .055 else None
 
 
 def locate_matching_seats(obs):

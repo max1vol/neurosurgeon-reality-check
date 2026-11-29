@@ -153,7 +153,10 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None, geometry=Non
                 if mode == "leaning_bolt":
                     degree_guesses = (30,)
                 elif mode == "flat_bolt":
-                    degree_guesses = (0, 180) if staged is None else (staged[1],)
+                    if staged is None:
+                        degree_guesses = (0, 180)
+                    else:
+                        degree_guesses = (0, 90, 180, -90) if staged[1] is None else (staged[1],)
                 elif mode == "edge_nut":
                     degree_guesses = (-90, 0, 90, 180)
                 elif mode == "flat_washer":
