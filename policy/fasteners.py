@@ -18,6 +18,7 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate
                           paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
+from .nut_yaw import held_nut_yaw
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm_staged_flat_nut, confirm_tray_nut,
                        identify_tray_nut, requested_tray_nut)
@@ -515,12 +516,14 @@ def edge_nut_needs_survey(nut):
     return nut is not None and nut.mode == "edge_nut" and nut.error > 2.9
 
 
-def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0], held_offset=None):
+def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0], held_offset=None, *, measured_yaw=None):
     # The closed aperture distinguishes a pinch on opposing flats from a
     # pinch on corners. The two alignments for the pocket differ by 30 degrees.
     palm, rotation = frames(q)[4:]
     opening_yaw = atan2(rotation[1, 1], rotation[0, 1])
     desired = plan.seat_yaw + (pi / 6 if aperture >= plan.corner_aperture else 0.)
+    if measured_yaw is not None:
+        desired, opening_yaw = plan.seat_yaw, measured_yaw
     shift = (desired - opening_yaw + pi / 6) % (pi / 3) - pi / 6
     if abs(shift) < .025:
         shift = 0.
@@ -1804,7 +1807,11 @@ class FastenerPolicy(Policy):
             if self.held_nut_model is not None and aperture > .24 and release.depth == .127:
                 held_offset = self.held_nut_model.release_offset(obs)
             adjustment = RELEASE_ADJUSTMENTS[choice]
-            updated = align_nut_release(self.commanded, release, aperture, adjustment, held_offset)
+            measured_yaw = held_nut_yaw(obs, aperture) if release.depth == .127 else None
+            updated = align_nut_release(self.commanded, release, aperture, adjustment, held_offset,
+                                        measured_yaw=measured_yaw)
+            if not updated and measured_yaw is not None:
+                updated = align_nut_release(self.commanded, release, aperture, adjustment, held_offset)
             if held_offset is not None and not updated:
                 updated = align_nut_release(self.commanded, release, aperture, adjustment)
             if choice and not updated:
