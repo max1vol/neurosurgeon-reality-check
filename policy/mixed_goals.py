@@ -1,4 +1,4 @@
-"""Identify a flat tray washer followed by an M16 bolt in the fixture."""
+"""Identify a flat tray washer followed by a bolt in its matching bore."""
 from dataclasses import dataclass
 import re
 
@@ -7,8 +7,9 @@ import numpy as np
 from scipy import ndimage
 
 from .arm import TABLE
-from .fixture_vision import DIRECTIONS, SourcePose, fit_part, ring, silhouettes
-from .goal_vision import M16_BORE_MODEL, WASHER_GEOMETRY, locate_matching_seats, observed_scene, source_masks
+from .fixture_vision import SourcePose, fit_part, ring, silhouettes
+from .goal_vision import (SeatModel, WASHER_GEOMETRY, bolt_fit_view_count, locate_matching_seats,
+                          observed_scene, source_masks)
 from .tray_vision import locate_table_washer
 from .vision import Part, cyan, decode, fixture_transform, mask_at, neutral_foreground, wrist_camera
 
@@ -22,6 +23,7 @@ class MixedWasherBore:
     fixture: np.ndarray
     washer: Part
     bolt: SourcePose
+    seat: SeatModel
     bore_clause: str
     close_view: bool = False
     initial_view: bool = False
@@ -93,17 +95,8 @@ def match_tray_washer(fixture, views, *, bridge_gaps=False):
     return True
 
 
-def corroborated_m16(source, views, *, minimum=2):
-    vertices = M16_BORE_MODEL.geometry.vertices @ source.rotation.T + source.center
-    matches = 0
-    for camera, shapes in source_masks(views):
-        pixels = camera.project(vertices)
-        support = (pixels @ DIRECTIONS.T).max(axis=0)
-        center = (pixels.min(axis=0) + pixels.max(axis=0)) * .5
-        if any(np.linalg.norm(shape.center - center) < 13.
-               and np.mean(np.abs(shape.support - support)) < 4.2 for shape in shapes):
-            matches += 1
-    return matches >= minimum
+def corroborated_bolt(source, seat, views, *, minimum=2):
+    return bolt_fit_view_count(source, seat, source_masks(views)) >= minimum
 
 
 def identify_mixed_washer_bore(obs):
@@ -114,22 +107,24 @@ def identify_mixed_washer_bore(obs):
     if fixture is None or not tray_has_washer(fixture, views):
         return False, None
     _, seats = locate_matching_seats(dict(obs, instruction=clause))
-    if len(seats) != 1 or seats[0][0].kind != "bolt" or seats[0][0].size != 16:
+    if len(seats) != 1 or seats[0][0].kind != "bolt":
         return False, None
-    bolt = seats[0][1]
+    seat, bolt = seats[0]
+    if seat.size != 16 and not re.search(rf"\bm{seat.size}\b", clause):
+        return False, None
     center = locate_table_washer(obs)
     if center is None:
         return True, None
-    if (np.linalg.norm(center - bolt.center[:2]) < .075 or not corroborated_m16(bolt, views)):
+    if (np.linalg.norm(center - bolt.center[:2]) < .075 or not corroborated_bolt(bolt, seat, views)):
         # A cropped washer can resemble a small bolt. Claim the washer before fitting again.
-        bolt = fit_part("bolt", source_masks(views), fixture, geometry=M16_BORE_MODEL.geometry,
+        bolt = fit_part("bolt", source_masks(views), fixture, geometry=seat.geometry,
                         exclude=(np.r_[center, TABLE + .0025],))
     if bolt is None or bolt.error >= 4.5 or np.linalg.norm(center - bolt.center[:2]) < .075:
         return True, None
-    initial_view = not corroborated_m16(bolt, views)
+    initial_view = not corroborated_bolt(bolt, seat, views)
     washer = Part(np.r_[center, TABLE + .003], np.array([0., 1., 0.]), .060, .060,
                   TABLE, TABLE + .006, 0.)
-    return True, MixedWasherBore(fixture, washer, bolt, clause, initial_view=initial_view)
+    return True, MixedWasherBore(fixture, washer, bolt, seat, clause, initial_view=initial_view)
 
 
 def confirm_mixed_bore(obs, plan):
@@ -140,13 +135,13 @@ def confirm_mixed_bore(obs, plan):
 
     def consistent(source):
         return (source is not None and np.linalg.norm(source.center - plan.bolt.center) < .042
-                and corroborated_m16(source, views))
+                and corroborated_bolt(source, plan.seat, views))
 
     if len(seats) == 1:
         seat, source = seats[0]
-        if seat.kind == "bolt" and seat.size == 16 and consistent(source):
+        if seat.kind == "bolt" and seat.size == plan.seat.size and consistent(source):
             return source
-    source = fit_part("bolt", source_masks(views), fixture, geometry=M16_BORE_MODEL.geometry,
+    source = fit_part("bolt", source_masks(views), fixture, geometry=plan.seat.geometry,
                       exclude=(plan.washer.center,))
     return source if consistent(source) else None
 
@@ -171,12 +166,12 @@ def fit_mixed_bolt_survey(obs, plan):
         nearby = [shape for shape, point in zip(shapes, points)
                   if np.linalg.norm(point[:2] - plan.bolt.center[:2]) < .072]
         source = fit_part("bolt", [(camera, nearby)], fixture, staged=(plan.bolt.center[:2], None),
-                          survey_camera=camera, geometry=M16_BORE_MODEL.geometry)
+                          survey_camera=camera, geometry=plan.seat.geometry)
         if source is None:
             continue
         heading = source.rotation[:, 0] @ plan.bolt.rotation[:, 0]
         # Require a fixed view in addition to the close wrist silhouette.
-        fixed = corroborated_m16(source, views[1:], minimum=1)
+        fixed = corroborated_bolt(source, plan.seat, views[1:], minimum=1)
         distance = np.linalg.norm(source.center[:2] - plan.bolt.center[:2])
         if (source.error < 3.55 and distance < .028 and heading >= .88 and fixed
                 and np.linalg.norm(source.center[:2] - plan.washer.center[:2]) >= .075):

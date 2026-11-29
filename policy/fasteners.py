@@ -808,7 +808,7 @@ class FastenerPolicy(Policy):
                 self.mixed_bore = mixed
                 return retry
         if mixed.close_view:
-            source = locate_surveyed_bolt(obs, mixed.fixture, M16_BORE_MODEL, mixed.bolt.center)
+            source = locate_surveyed_bolt(obs, mixed.fixture, mixed.seat, mixed.bolt.center)
             if (source is None or source.error > 3.55
                     or np.linalg.norm(source.center[:2] - mixed.bolt.center[:2]) > .028
                     or source.rotation[:, 0] @ mixed.bolt.rotation[:, 0] < .88):
@@ -822,7 +822,7 @@ class FastenerPolicy(Policy):
                     return view
         if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
             return []
-        return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
+        return self.matching_moves(self.commanded, mixed.fixture, [(mixed.seat, source)])
 
     def park_after_empty_washer(self, fixture):
         if self.mixed_bore is not None:
