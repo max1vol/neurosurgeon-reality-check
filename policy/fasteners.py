@@ -17,6 +17,7 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate
                           locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
                           paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
+from .m16_rim import M16RimCalibration
 from . import mixed_bolts, mixed_nuts, mixed_tray
 from .mixed_goals import (confirm_mixed_bore, fit_mixed_bolt_survey, fit_reversed_mixed_bolt,
                           identify_mixed_washer_bore)
@@ -599,7 +600,7 @@ def build_large_bore_path(q, fixture, source, priors, seat):
 
 def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050,
                     *, check_pickup=False, retry=False, over_washer=False,
-                    late_retry=False, verify_late_retry=False, soft_m16_descent=False, terminal_yaw=0.):
+                    late_retry=False, verify_late_retry=False, soft_m16_descent=False, terminal_yaw=0., terminal_offset=None):
     if shaft_length > .09:
         return build_large_bore_path(q, fixture, source, priors, seat)
     approach_open = .41 if retry else .45 if staged else 1.
@@ -620,6 +621,8 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
         if over_washer:
             release_height -= .008
         destination = fixture_transform(np.r_[seat, release_height], fixture)
+        if terminal_offset is not None:
+            destination[:2] += terminal_offset
         for opening in (base, base @ np.diag([-1., -1., 1.])):
             for tilt in (.49, .68, .36, .87, .96, 1.03):
                 grip = Rotation.from_rotvec(-tilt * pivot).as_matrix() @ opening
@@ -735,6 +738,8 @@ class FastenerPolicy(Policy):
         self.held_nut_model = HeldNutModel.load(held_file) if held_file.is_file() else None
         descent_file = path.with_name("m16_descent.json")
         self.m16_descent = M16DescentModel.load(descent_file) if descent_file.is_file() else None
+        rim_file = path.with_name("m16_rim.json")
+        self.m16_rim = M16RimCalibration.load(rim_file) if rim_file.is_file() else None
         self.episode_id = None
 
     def nut_release_action(self, q, release, aperture):
@@ -1506,8 +1511,7 @@ class FastenerPolicy(Policy):
         if scan.staged is None:
             return self.fixture_moves(fixture, sources, dict(obs, images=scan.images))
         if "bolt" in sources:
-            return build_bore_path(self.commanded, fixture, sources["bolt"], self.motion,
-                                   staged=True, check_pickup=True)
+            return self.fixture_bore_path(self.commanded, fixture, sources["bolt"], staged=True)
         if not scan.staged_oblique and obs["step"] < 850:
             # Center a second wrist view on the setdown when the usual view misses it.
             return self.resurvey_staged_bolt(scan)
@@ -1550,14 +1554,22 @@ class FastenerPolicy(Policy):
         path = [settle, *moves]
         return path if self.clears_nut_pickup(fixture, path) else []
 
+    def fixture_bore_path(self, q, fixture, bolt, **options):
+        if self.m16_rim_shift is not None:
+            moves = build_bore_path(q, fixture, bolt, self.motion, check_pickup=True,
+                                    terminal_offset=self.m16_rim_shift, **options)
+            if moves:
+                return moves
+        return build_bore_path(q, fixture, bolt, self.motion, check_pickup=True, **options)
+
     def bolt_moves(self, q, fixture, bolt, observed):
         if bolt is None:
             return []
-        path = [] if bolt.mode == "leaning_bolt" else build_bore_path(q, fixture, bolt, self.motion, check_pickup=True)
+        path = [] if bolt.mode == "leaning_bolt" else self.fixture_bore_path(q, fixture, bolt)
         if path and self.m16_descent is not None and observed.get("task_id") == "bolt_and_nut_to_fixture":
             opening = next((move for move in path if move.gripper == .58), None)
             if opening is not None and self.m16_descent.prefer_slow_descent(opening.q, fixture, bolt):
-                path = build_bore_path(q, fixture, bolt, self.motion, check_pickup=True, soft_m16_descent=True) or path
+                path = self.fixture_bore_path(q, fixture, bolt, soft_m16_descent=True) or path
         if not path:
             retry_empty_stage = (observed["task_id"] == "bolt_and_nut_to_fixture"
                                  and bolt.mode == "flat_bolt" and bolt.center[1] < -.43)
@@ -1767,7 +1779,7 @@ class FastenerPolicy(Policy):
         center, yaw = expected
         position, rotation = part_transform("flat_bolt", np.r_[center, np.deg2rad(yaw)], pickup.fixture, .010)
         staged = SourcePose(position, rotation, "flat_bolt", 0.)
-        nominal = build_bore_path(HOME, pickup.fixture, staged, self.motion, staged=True, check_pickup=True)
+        nominal = self.fixture_bore_path(HOME, pickup.fixture, staged, staged=True)
         staging_ticks = estimated_ticks_to_release(self.commanded, path, opening=None)
         placement_ticks = estimated_ticks_to_release(HOME, nominal)
         if (staging_ticks is None or placement_ticks is None
@@ -1973,6 +1985,8 @@ class FastenerPolicy(Policy):
         if standing_size is not None:
             self.moves, self.standing_tray_scan = begin(self.commanded, obs, standing_size)
             return
+        if self.m16_rim is not None and obs.get("task_id") == "bolt_and_nut_to_fixture":
+            self.m16_rim_shift = self.m16_rim.release_offset(obs)
         self.moves = self.plan(obs)
         if self.moves:
             if obs.get("task_id") == "bolt_to_tray" and "bolt" in obs["instruction"].lower():
@@ -2062,8 +2076,7 @@ class FastenerPolicy(Policy):
                     scan = FixtureScan(obs["images"].copy(), fixture, sources, staged, None)
                     self.moves = self.resurvey_staged_bolt(scan)
                 if not self.moves:
-                    self.moves = build_bore_path(self.commanded, fixture, bolt, self.motion,
-                                                 staged=True, check_pickup=True)
+                    self.moves = self.fixture_bore_path(self.commanded, fixture, bolt, staged=True)
             elif fixture is not None:
                 self.moves = self.survey_fixture(obs, fixture, {}, staged)
         if self.index >= len(self.moves) and self.tray_backgrounds is not None:
