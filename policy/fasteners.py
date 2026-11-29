@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import (SeatModel, locate_matching_seats, locate_staged_part,
+from .goal_vision import (M16_BORE_MODEL, SeatModel, locate_matching_seats, locate_staged_part,
                           locate_surveyed_bolt, locate_surveyed_nut)
 from .held_nut import HeldNutModel
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
@@ -57,10 +57,20 @@ class BoreStage:
 
 
 @dataclass(frozen=True)
+class FixtureScan:
+    images: dict[str, str]
+    fixture: np.ndarray
+    sources: dict[str, SourcePose]
+    staged: tuple[np.ndarray, float] | None
+    focused_bolt: SourcePose | None
+
+
+@dataclass(frozen=True)
 class BoltPickup:
     fixture: np.ndarray
     source: SourcePose
     lift_count: int
+    staged: bool
 
 
 @dataclass(frozen=True)
@@ -154,7 +164,7 @@ def axis_orientation(part, kind):
     return axis if part.asymmetry >= 0 else -axis
 
 
-def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True):
+def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True, wall_opening=None):
     kind, skill, part, seat = item
     motion = priors[skill]
     speed = float(np.clip(motion["travel_m_s"], .12, .27))
@@ -162,7 +172,9 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
     axis = axis_orientation(part, kind)
     initial = frames(q)[5]
     opening = np.array([-axis[1], axis[0], 0.])
-    if kind == "washer" and align_washer:
+    if wall_opening is not None:
+        opening = wall_opening
+    elif kind == "washer" and align_washer:
         # A round washer can be picked at its release angle.
         opening = np.array([-np.sin(fixture[2]), np.cos(fixture[2]), 0.])
     if kind == "bolt" and abs(axis[2]) > .70:
@@ -195,11 +207,13 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
             open_at_drop = np.array([-tray_long[1], tray_long[0], 0.])
             drop_rot = yaw_for_opening(open_at_drop, grip_rot)
         else:
-            drop_rot = yaw_for_opening(tray_long, grip_rot)
+            drop_rot = grip_rot if wall_opening is not None else yaw_for_opening(tray_long, grip_rot)
         pick_offset = part.center[2] - pick[2]
         release_z = TABLE + (.035 if kind == "washer" else .022 + .5 * (part.top - part.bottom))
         release = np.array([*zone[:2], max(TABLE + .17, release_z - pick_offset)])
-        if part.flat_tray_release:
+        if wall_opening is not None:
+            release[2] = max(release[2], BLOCK_TOP + FINGERTIP_OFFSET + .012)
+        elif part.flat_tray_release:
             # Leave extra clearance above the tray wall for the uncertain grasp offset.
             release[2] = max(release[2], TABLE + .022 + FINGERTIP_OFFSET + .09)
         elif kind == "bolt" and abs(axis[2]) > .60 and approach_tilt:
@@ -390,6 +404,21 @@ def survey_moves(q, palm):
     return builder.moves
 
 
+def centered_survey(q, point, height, limits):
+    home, rotation = frames(HOME)[4:]
+    reference = solve(HOME, np.r_[home[:2], height], rotation)
+    if reference is None:
+        return []
+    pixels = np.array([[319.5, 179.5]])
+    center = wrist_camera(reference).on_plane(pixels, point[2])[0, :2]
+    xy = np.clip(point[:2] + home[:2] - center, *limits)
+    return survey_moves(q, np.r_[xy, height])
+
+
+def distant_bolt_needs_survey(bolt):
+    return bolt is not None and bolt.center[1] < -.43 and bolt.error > 1.65
+
+
 def align_nut_release(q, plan, aperture, adjustment=RELEASE_ADJUSTMENTS[0], held_offset=None):
     # The closed aperture distinguishes a pinch on opposing flats from a
     # pinch on corners. The two alignments for the pocket differ by 30 degrees.
@@ -493,7 +522,7 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                     continue
                 if check_pickup:
                     index = path.lift_start
-                    pickup = BoltPickup(fixture, source, path.lift_end - index)
+                    pickup = BoltPickup(fixture, source, path.lift_end - index, staged)
                     path.moves[index] = replace(path.moves[index], bolt_pickup=pickup)
                 return path.moves
     return []
@@ -581,8 +610,7 @@ class FastenerPolicy(Policy):
         if initial_right is None and all(word in instruction for word in ("bolt", "nut", "pocket")):
             fixture, sources = locate_fixture_sources(obs)
             bolt = sources.get("bolt")
-            far_bolt = bolt is not None and bolt.center[1] < -.44 and bolt.error > 1.65
-            if fixture is not None and (len(sources) < 2 or far_bolt):
+            if fixture is not None and (len(sources) < 2 or distant_bolt_needs_survey(bolt)):
                 survey = self.survey_fixture(obs, fixture, sources)
                 if survey:
                     return survey
@@ -650,8 +678,20 @@ class FastenerPolicy(Policy):
         local = (part.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
         if abs(local[0]) < .155 and abs(local[1]) < .145:
             return []
+        wall = np.clip(local, [-.026, -.115], [.125, .115])
+        offset = local - wall
+        distance = np.linalg.norm(offset)
+        wall_opening = None
+        if .025 < distance < .075:
+            turn = z_rotation(fixture[2])
+            opening = np.array([-part.axis[1], part.axis[0]]) @ turn[:2, :2]
+            normal = offset / distance
+            # The open jaw span can overlap the block before the fingers close.
+            if distance < .082 * abs(opening @ normal) + .016:
+                wall_opening = turn @ [-normal[1], normal[0], 0.]
         try:
-            return build_skill(self.commanded, fixture, items[0], self.motion, align_washer=False)
+            return build_skill(self.commanded, fixture, items[0], self.motion, align_washer=False,
+                               wall_opening=wall_opening)
         except ValueError:
             return []
 
@@ -691,15 +731,7 @@ class FastenerPolicy(Policy):
             survey_nut = seat.kind == "nut" and seat.size == 36
             if not (survey_bolt or survey_nut):
                 continue
-            home, rotation = frames(HOME)[4:]
-            height = .27
-            reference = solve(HOME, np.r_[home[:2], height], rotation)
-            if reference is None:
-                break
-            pixels = np.array([[319.5, 179.5]])
-            center = wrist_camera(reference).on_plane(pixels, source.center[2])[0, :2]
-            xy = np.clip(source.center[:2] + home[:2] - center, [.49, -.49], [.81, -.04])
-            scan = survey_moves(self.commanded, np.r_[xy, height])
+            scan = centered_survey(self.commanded, source.center, .27, ([.49, -.49], [.81, -.04]))
             if scan:
                 self.matching_source_scan = (fixture, items, index, False)
                 return scan
@@ -790,9 +822,17 @@ class FastenerPolicy(Policy):
         return moves
 
     def survey_fixture(self, obs, fixture, sources, staged=None):
-        moves = survey_moves(self.commanded, np.array([.80, -.24, .255]))
+        focus = None
+        moves = []
+        bolt = sources.get("bolt")
+        if staged is None and distant_bolt_needs_survey(bolt):
+            moves = centered_survey(self.commanded, bolt.center, .25, ([.49, -.52], [.83, -.04]))
+            if moves:
+                focus = bolt
+        if not moves:
+            moves = survey_moves(self.commanded, np.array([.80, -.24, .255]))
         if moves:
-            self.fixture_scan = (obs["images"].copy(), fixture, sources, staged)
+            self.fixture_scan = FixtureScan(obs["images"].copy(), fixture, sources, staged, focus)
         return moves
 
     def fixture_moves(self, fixture, sources):
@@ -819,6 +859,14 @@ class FastenerPolicy(Policy):
             path, self.staged_bolt = lay_bolt_flat(q, bolt, self.motion)
         return path
 
+    def retry_empty_staged_pickup(self, pickup):
+        # Lift clear before trying the alternate grasp from the localized staging area.
+        lift = self.moves[self.index:self.index + min(pickup.lift_count, 2)]
+        clearance = [replace(point, gripper=.52, bolt_pickup=None) for point in lift]
+        retry = build_bore_path(clearance[-1].q, pickup.fixture, pickup.source, self.motion,
+                                staged=True, retry=True)
+        self.moves[self.index:] = clearance + retry
+
     def retreat_after_missed_pickup(self, pickup, wrong_end):
         lift = self.moves[self.index:self.index + pickup.lift_count]
         builder = PathBuilder(lift[-1].q)
@@ -838,7 +886,9 @@ class FastenerPolicy(Policy):
         center = pickup.source.center[:2]
         direction = pickup.source.rotation[:, 0]
         heading = atan2(direction[1], direction[0]) * 180 / pi
-        hint = (center, heading + 180 if retry.opposite_end else None)
+        # A wide pinch can catch the head even when the original heading was right.
+        use_opposite = retry.opposite_end and pickup.source.error > 1.25
+        hint = (center, heading + 180 if use_opposite else None)
         if retry.parked_images is None:
             height = .255
             home = frames(HOME)[4]
@@ -953,12 +1003,19 @@ class FastenerPolicy(Policy):
             self.moves = self.resume_matching_survey(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.fixture_scan is not None:
-            images, fixture, sources, staged = self.fixture_scan
+            scan = self.fixture_scan
             self.fixture_scan = None
-            _, other = locate_fixture_sources(obs, staged, parked_images=images)
+            fixture, sources, staged = scan.fixture, scan.sources, scan.staged
+            _, other = locate_fixture_sources(obs, staged, parked_images=scan.images)
             for kind, estimate in other.items():
                 if kind not in sources or estimate.error < sources[kind].error:
                     sources[kind] = estimate
+            if scan.focused_bolt is not None:
+                expected = scan.focused_bolt.center
+                refined = locate_surveyed_bolt(obs, fixture, M16_BORE_MODEL, expected)
+                if (refined is not None and refined.error <= 2.65
+                        and np.linalg.norm(refined.center[:2] - expected[:2]) < .042):
+                    sources["bolt"] = refined
             if staged is None:
                 self.moves = self.fixture_moves(fixture, sources)
             elif "bolt" in sources:
@@ -995,12 +1052,16 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
-        if target.bolt_pickup is not None and obs["step"] < 775:
+        if target.bolt_pickup is not None:
             aperture = obs["proprio"]["gripper"]
+            empty = aperture < .105
             wrong_end = .185 < aperture < .25
-            if aperture < .105 or wrong_end:
-                self.retreat_after_missed_pickup(target.bolt_pickup, wrong_end)
-                target = self.moves[self.index]
+            pickup = target.bolt_pickup
+            if pickup.staged and empty and 775 <= obs["step"] < 925:
+                self.retry_empty_staged_pickup(pickup)
+            elif (empty or wrong_end) and obs["step"] < 775:
+                self.retreat_after_missed_pickup(pickup, wrong_end)
+            target = self.moves[self.index]
         if target.nut_release is not None:
             release = target.nut_release
             aperture = obs["proprio"]["gripper"]

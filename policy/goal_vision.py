@@ -37,8 +37,9 @@ def pocket(size, xy, flats, thickness, floor):
     return SeatModel("nut", size, xy, floor + thickness, radius, thickness, geometry)
 
 
+M16_BORE_MODEL = bore(16, (.0072, .0035), .050, .010, .024, .010)
 SEATS = (
-    bore(16, (.0072, .0035), .050, .010, .024, .010),
+    M16_BORE_MODEL,
     bore(24, (.0072, .086), .070, .015, .036, .015),
     bore(30, (.0072, -.0825), .100, .0187, .046, .0196),
     pocket(24, (.07735, -.0825), .036, .0215, .105),
