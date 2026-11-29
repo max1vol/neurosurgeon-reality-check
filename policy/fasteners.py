@@ -283,13 +283,14 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
                 # A short upright silhouette can understate the offset of the held bolt.
                 clearance = BLOCK_TOP + .012 - FINGERTIP_OFFSET * drop_rot[2, 2]
                 release[2] = max(release[2], clearance)
-            if approach_tilt > .80 and part.span >= .115:
-                # During the steeper M30 transfer the linkage can sweep across the raised block.
+            if approach_tilt > .80 and part.span >= .105:
+                # A partly occluded long-bolt silhouette needs stronger evidence of overlap.
                 open_jaws = np.array([[x, y, z] for x in (-.014, .014) for y in (-.075, .075)
                                       for z in (.115, FINGERTIP_OFFSET)])
                 envelope = open_jaws @ drop_rot.T
                 local = (envelope[:, :2] + release[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
-                over_block = (local[:, 0] > -.038) & (local[:, 0] < .137) & (np.abs(local[:, 1]) < .127)
+                front_limit = -.038 if part.span >= .115 else -.035
+                over_block = (local[:, 0] > front_limit) & (local[:, 0] < .137) & (np.abs(local[:, 1]) < .127)
                 if np.any(over_block):
                     release[2] = max(release[2], BLOCK_TOP + .012 - np.min(envelope[over_block, 2]))
     elif kind == "nut":
