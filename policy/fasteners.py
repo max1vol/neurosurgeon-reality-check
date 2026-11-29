@@ -713,6 +713,13 @@ class FastenerPolicy(Policy):
         seat, source = items[index]
         refine = locate_surveyed_nut if seat.kind == "nut" else locate_surveyed_bolt
         refined = refine(obs, fixture, seat, source.center)
+        if seat.kind == "nut" and refined is not None:
+            # A contradictory view must fit better than the original pose.
+            displaced = np.linalg.norm(refined.center[:2] - source.center[:2]) > .055
+            different_pose = refined.mode != source.mode
+            if ((displaced and refined.error + .40 >= source.error)
+                    or (different_pose and refined.error + .15 >= source.error)):
+                refined = None
         if refined is None and seat.kind == "nut" and not second_view:
             # Move the arm's shadow across the table before looking again.
             palm = frames(self.commanded)[4]
