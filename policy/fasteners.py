@@ -97,7 +97,7 @@ class Waypoint:
     speed: float
     nut_release: NutRelease | None = None
     bolt_pickup: BoltPickup | None = None
-    mixed_washer_lift: bool = False
+    washer_lift_fixture: np.ndarray | None = None
 
 
 def action(delta, gripper):
@@ -264,7 +264,7 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
     transit[2] = carried[2]
     builder.line(transit, grip_rot, 0., speed)
     if check_washer_lift:
-        builder.moves[-1] = replace(builder.moves[-1], mixed_washer_lift=True)
+        builder.moves[-1] = replace(builder.moves[-1], washer_lift_fixture=fixture)
     builder.line(carried, grip_rot, 0., speed)
     builder.line(carried, drop_rot, 0., min(speed, .12))
     builder.line(release, drop_rot, 0., min(speed, .095))
@@ -711,7 +711,10 @@ class FastenerPolicy(Policy):
                     tilts = (0.,)
                 for tilt in tilts:
                     try:
-                        path = build_skill(self.commanded if not moves else HOME, fixture, item, self.motion, tilt)
+                        check_lift = (kind == "washer" and obs.get("task_id") == "bolt_to_tray"
+                                      and fixture_clearance(fixture, part.center[:2]) > .105)
+                        path = build_skill(self.commanded if not moves else HOME, fixture, item, self.motion,
+                                           tilt, check_washer_lift=check_lift)
                     except ValueError:
                         continue
                     moves.extend(path)
@@ -778,10 +781,10 @@ class FastenerPolicy(Policy):
             return []
         return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
 
-    def park_after_empty_mixed_washer(self):
-        mixed = self.mixed_bore
-        self.mixed_bore = replace(mixed, washer_empty=True)
-        if pickup_crosses_fixture(self.commanded, HOME, 1., mixed.fixture):
+    def park_after_empty_washer(self, fixture):
+        if self.mixed_bore is not None:
+            self.mixed_bore = replace(self.mixed_bore, washer_empty=True)
+        if pickup_crosses_fixture(self.commanded, HOME, 1., fixture):
             return
         builder = PathBuilder(self.commanded)
         try:
@@ -1638,9 +1641,9 @@ class FastenerPolicy(Policy):
         distance = np.max(np.abs(target.q - measured))
         if np.max(np.abs(self.commanded - target.q)) <= 1e-5 and (distance < .028 or self.waiting > 45):
             if self.waiting >= target.dwell:
-                if (target.mixed_washer_lift and self.mixed_bore is not None and distance < .028
+                if (target.washer_lift_fixture is not None and distance < .028
                         and obs["proprio"]["gripper"] < .105):
-                    self.park_after_empty_mixed_washer()
+                    self.park_after_empty_washer(target.washer_lift_fixture)
                 self.index += 1
                 self.waiting = 0
             else:
