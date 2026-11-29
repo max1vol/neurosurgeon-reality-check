@@ -462,6 +462,9 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
     if approach_open == 1. and shaft_length <= .06 and fixture_clearance(fixture, source.center[:2]) < .14:
         # The open outer links can catch the fixture at a tilted pickup.
         approach_open = .57
+    # Grip the straight part of the short shaft farther from the head after staging.
+    grasp_offset = .013 if staged and shaft_length <= .06 else .007
+    grasp_depth = .119 if retry else .114
     axis = source.rotation[:, 0]
     turn = rotation_between(axis, UP)
     pivot = np.cross(axis, UP)
@@ -477,8 +480,7 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
             for tilt in (.49, .68, .36, .87, .96, 1.03):
                 grip = Rotation.from_rotvec(-tilt * pivot).as_matrix() @ opening
                 drop = turn @ grip
-                grasp_depth = .119 if retry else .114
-                pick = source.center - .007 * axis - grasp_depth * grip[:, 2]
+                pick = source.center - grasp_offset * axis - grasp_depth * grip[:, 2]
                 floor = TABLE + .001 - FINGERTIP_OFFSET * grip[2, 2] + .0135 * abs(grip[2, 0])
                 if clear_table and pick[2] < floor:
                     pick -= ((floor - pick[2]) / -grip[2, 2]) * grip[:, 2]
