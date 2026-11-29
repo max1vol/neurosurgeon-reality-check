@@ -322,6 +322,18 @@ def build_nut_path(q, fixture, source, motion, park=True, seat=NUT_POCKET):
     else:
         base = yaw_for_opening(source.rotation[:, 0], initial)
         choices = [(np.eye(3), base)]
+        if tuple(seat) == NUT_POCKET:
+            def pad_clearance(grip, half_span):
+                pads = np.array([[x, y] for x in (-.021, 0., .021) for y in (-half_span, half_span)])
+                projected = source.center[:2] + pads @ grip[:2, :2].T
+                return np.min(fixture_clearance(fixture, projected))
+
+            if pad_clearance(base, .075) < .008:
+                # The hex flats give three equivalent grasps. Keep the open pads outside the fixture.
+                approach_open = .60
+                alternatives = [base, z_rotation(-pi / 3) @ base, z_rotation(pi / 3) @ base]
+                alternatives.sort(key=lambda grip: pad_clearance(grip, .051), reverse=True)
+                choices = [(np.eye(3), grip) for grip in alternatives]
     for turn, grip in choices:
         flat = turn @ source.rotation
         yaw = atan2(flat[1, 0], flat[0, 0])
