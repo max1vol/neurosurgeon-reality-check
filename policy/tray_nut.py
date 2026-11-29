@@ -154,7 +154,7 @@ def identify_tray_nut(obs, requested_size, tray):
         if fixed and fixed[0] < 2.2:
             return fixture, model, replace(source, mode="survey_edge"), True
     if size == 30:
-        clipped = clipped_nut_source(model, masks[1:])
+        clipped = clipped_nut_source(model, masks[1:], views[-1])
         if clipped is not None:
             return fixture, model, clipped, True
     return None
@@ -270,7 +270,30 @@ def right_nut_survey_bounds(center):
     return .799 < center[0] < .896 and -.375 < center[1] < -.228
 
 
-def clipped_nut_source(model, masks):
+def bottom_border_silhouette(view):
+    camera, frame, goal = view
+    diff = frame.astype(np.int16) - goal.astype(np.int16)
+    positive = (np.mean(diff[-12:], axis=2) > 18) & (np.max(np.abs(diff[-12:]), axis=2) > 26)
+    positive &= ~cyan(frame[-12:]) & ~cyan(goal[-12:])
+    mask = cv2.morphologyEx(positive.astype(np.uint8), cv2.MORPH_CLOSE, MASK_KERNEL)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    shapes = []
+    for contour in contours:
+        _, y, width, height = cv2.boundingRect(contour)
+        if y + height != len(positive) or not 12 <= width <= 48 or not 3 <= height <= 10:
+            continue
+        if cv2.contourArea(contour) < 14:
+            continue
+        points = cv2.convexHull(contour)[:, 0] + [0, len(frame) - len(positive)]
+        lo, hi = points.min(axis=0), points.max(axis=0)
+        shapes.append(Silhouette((lo + hi) / 2, (points @ DIRECTIONS.T).max(axis=0),
+                                 np.linalg.norm(hi - lo) / 2))
+    return camera, shapes
+
+
+def clipped_nut_source(model, masks, right_view):
+    if len(masks[0][1]) == 1 and not masks[1][1]:
+        masks = [masks[0], bottom_border_silhouette(right_view)]
     views = clipped_nut_views(masks)
     if not views:
         return None
