@@ -117,6 +117,8 @@ class Waypoint:
     nut_release: NutRelease | None = None
     bolt_pickup: BoltPickup | None = None
     washer_lift_fixture: np.ndarray | None = None
+    late_retry_pickup: BoltPickup | None = None
+    verify_late_retry: bool = False
 
 
 def action(delta, gripper):
@@ -568,7 +570,8 @@ def build_large_bore_path(q, fixture, source, priors, seat):
 
 
 def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, shaft_length=.050,
-                    *, check_pickup=False, retry=False, over_washer=False):
+                    *, check_pickup=False, retry=False, over_washer=False,
+                    late_retry=False, verify_late_retry=False):
     if shaft_length > .09:
         return build_large_bore_path(q, fixture, source, priors, seat)
     approach_open = .41 if retry else .45 if staged else 1.
@@ -605,10 +608,13 @@ def build_bore_path(q, fixture, source, priors, staged=False, seat=SMALL_BORE, s
                                     pickup_fixture=fixture if check_pickup and not staged else None)
                 except ValueError:
                     continue
-                if check_pickup:
+                if check_pickup or late_retry or verify_late_retry:
                     index = path.lift_start
                     pickup = BoltPickup(fixture, source, path.lift_end - index, staged)
-                    path.moves[index] = replace(path.moves[index], bolt_pickup=pickup)
+                    path.moves[index] = replace(path.moves[index],
+                                                bolt_pickup=pickup if check_pickup else None,
+                                                late_retry_pickup=pickup if late_retry or verify_late_retry else None,
+                                                verify_late_retry=verify_late_retry)
                 return path.moves
     return []
 
@@ -1404,7 +1410,45 @@ class FastenerPolicy(Policy):
         if (bolt is None or np.linalg.norm(bolt.center[:2] - center) > .060
                 or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055):
             return []
-        return build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True)
+        eligible = (obs["task_id"] == "bolt_and_nut_to_fixture" and bolt.mode == "flat_bolt"
+                    and bolt.center[1] < -.43)
+        return build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True,
+                               late_retry=eligible)
+
+    def late_retry_lift(self, pickup):
+        moves = []
+        for point in self.moves[self.index:self.index + pickup.lift_count]:
+            moves.append(replace(point, gripper=.49, late_retry_pickup=None, verify_late_retry=False))
+            if frames(point.q)[4][2] > .10:
+                return moves
+        return []
+
+    def prepare_late_empty_retry(self, pickup):
+        from .late_empty_retry import checked_leg
+        lift = self.late_retry_lift(pickup)
+        if not lift or abs(lift[-1].q[0] - self.commanded[0]) > .23:
+            return
+        aim = np.r_[pickup.source.center[:2], TABLE + .010]
+        survey = centered_survey(lift[-1].q, aim, .255, ([.52, -.50], [.83, -.12]), yaw=.62)
+        if not survey or not checked_leg(lift[-1].q, survey[0], pickup.fixture):
+            return
+        self.late_retry_survey = pickup
+        self.moves[self.index:] = lift + survey
+
+    def finish_late_empty_retry(self, obs):
+        from .late_empty_retry import checked_leg, confirmed_late_source, estimated_ticks_to_release
+        pickup = self.late_retry_survey
+        self.late_retry_survey = None
+        source = confirmed_late_source(obs, pickup.source, pickup.fixture)
+        if source is None:
+            return []
+        path = build_bore_path(self.commanded, pickup.fixture, source, self.motion,
+                               staged=True, retry=True, verify_late_retry=True)
+        estimate = estimated_ticks_to_release(self.commanded, path)
+        if (not path or estimate is None or obs["step"] + estimate + 32 >= 1200
+                or not checked_leg(self.commanded, path[0], pickup.fixture)):
+            return []
+        return path
 
     def recover_edge_nut(self, obs, release):
         aperture = obs["proprio"]["gripper"]
@@ -1516,7 +1560,8 @@ class FastenerPolicy(Policy):
         return (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
-            or self.bolt_retry is not None or self.matching_survey is not None or self.matching_source_scan is not None
+            or self.bolt_retry is not None or self.late_retry_survey is not None
+            or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
             or self.matching_size_scan is not None
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
@@ -1541,6 +1586,7 @@ class FastenerPolicy(Policy):
         self.nut_stage = None
         self.bore_stage = None
         self.bolt_retry = None
+        self.late_retry_survey = None
         self.matching_survey = None
         self.matching_source_scan = None
         self.matching_polarity_scan = None
@@ -1649,6 +1695,9 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.washer_retry_pending:
             self.moves = self.retry_washer(obs) or self.retry_block_washer(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.late_retry_survey is not None:
+            self.moves = self.finish_late_empty_retry(obs)
+            self.index = 0
         if self.index >= len(self.moves) and self.bolt_retry is not None:
             self.moves = self.retry_bolt_pickup(obs)
             self.index = 0
@@ -1661,6 +1710,19 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
+        if target.late_retry_pickup is not None:
+            aperture = obs["proprio"]["gripper"]
+            if target.verify_late_retry:
+                if not .105 < aperture < .185:
+                    lift = self.late_retry_lift(target.late_retry_pickup)
+                    release = Waypoint(self.commanded.copy(), .49, 12, .16)
+                    self.moves[self.index:] = [release] + lift
+            elif aperture < .105 and 775 <= obs["step"] < 900:
+                self.prepare_late_empty_retry(target.late_retry_pickup)
+            target = self.moves[self.index]
+            if target.late_retry_pickup is not None:
+                target = replace(target, late_retry_pickup=None, verify_late_retry=False)
+                self.moves[self.index] = target
         if target.bolt_pickup is not None:
             aperture = obs["proprio"]["gripper"]
             empty = aperture < .105
@@ -1708,6 +1770,7 @@ class FastenerPolicy(Policy):
             self.nut_stage = None
             self.bore_stage = None
             self.bolt_retry = None
+            self.late_retry_survey = None
             self.matching_survey = None
             self.matching_source_scan = None
             self.matching_polarity_scan = None
