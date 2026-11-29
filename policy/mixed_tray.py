@@ -21,6 +21,11 @@ VERB = r"(?:put|place|move|set|lay)"
 DESTINATION = r"(?:flat )?(?:in|into|inside) (?:the )?tray"
 INTENTS = [re.compile(rf"{VERB} (?:both )?(?:the )?{a} and (?:the )?{b} {DESTINATION}\.?",
                       re.IGNORECASE) for a, b in ((BOLT, WASHER), (WASHER, BOLT))]
+UNSPECIFIED_SIZE = 0
+GENERIC_INTENT = re.compile(
+    rf"{VERB} (?:both )?(?:the )?washer and (?:the )?bolt (?:in|into|inside) (?:the )?tray\.?",
+    re.IGNORECASE,
+)
 WASHER_BORE = np.column_stack((ring(.012, 20), np.zeros(20)))
 
 
@@ -42,7 +47,7 @@ def requested(instruction):
         match = pattern.fullmatch(text)
         if match is not None:
             return int(match["size"][:2])
-    return None
+    return UNSPECIFIED_SIZE if GENERIC_INTENT.fullmatch(text) else None
 
 
 def washer_view_support(fixture, views, slot, *, half_extent):
@@ -102,18 +107,20 @@ def medium_bolt_extension(fixture, views, slot):
     return supported == 2
 
 
-def identified_slots(fixture, views, size):
+def identified_slots(fixture, views, requested_size):
+    sizes = (16, 24) if requested_size == UNSPECIFIED_SIZE else (requested_size,)
     slot_roles = []
     for bolt_slot, washer_slot in (SLOTS, SLOTS[::-1]):
         scores = tray_slot_scores(fixture, views, bolt_slot)
-        rivals = max(score for other, score in scores.items() if other != size)
-        if scores[size] < .48 or scores[size] < rivals:
-            continue
-        if scores[size] < rivals + .065 and not (size == 24 and scores[24] >= scores[30] + .065
-                and medium_bolt_extension(fixture, views, bolt_slot)):
-            continue
-        if washer_outline(fixture, views, washer_slot):
-            slot_roles.append((bolt_slot, washer_slot))
+        for size in sizes:
+            rivals = max(score for other, score in scores.items() if other != size)
+            if scores[size] < .48 or scores[size] < rivals:
+                continue
+            if scores[size] < rivals + .065 and not (size == 24 and scores[24] >= scores[30] + .065
+                    and medium_bolt_extension(fixture, views, bolt_slot)):
+                continue
+            if washer_outline(fixture, views, washer_slot):
+                slot_roles.append((size, bolt_slot, washer_slot))
     return slot_roles[0] if len(slot_roles) == 1 else None
 
 
@@ -124,7 +131,7 @@ def begin(q, obs, size, motion):
     slots = identified_slots(fixture, views, size)
     if slots is None:
         return [], None
-    bolt_slot, washer_slot = slots
+    size, bolt_slot, washer_slot = slots
     washer = locate_table_washer(obs)
     if (washer is None or arm.fixture_clearance(fixture, washer) < .115
             or not corroborates_table_washer(fixture, views, washer)):
