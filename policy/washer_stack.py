@@ -214,12 +214,12 @@ def finish(q, obs, scan, motion):
     return (park.moves + moves, None) if moves else ([], None)
 
 
-def transfer(q, fixture, xy, target, motion):
+def transfer(q, fixture, xy, target, motion, *, shaft_height=.085, thickness=.005, diameter=.060):
     if np.linalg.norm(xy - target[:2]) < .130:
         return []
     rotation = arm.yaw_for_opening(arm.z_rotation(fixture[2])[:, 0], arm.frames(q)[5])
     pick = np.r_[xy, arm.TABLE + .134]
-    release = np.r_[target[:2], arm.TABLE + .085 + .0035 + .0025 + .131]
+    release = np.r_[target[:2], arm.TABLE + shaft_height + .0035 + .5 * thickness + .131]
     try:
         path = arm.transfer(q, pick, rotation, release, rotation, motion["close_steps"],
                             .77, .18, pickup_fixture=fixture)
@@ -232,5 +232,6 @@ def transfer(q, fixture, xy, target, motion):
             return []
         previous, opening = move.q, move.gripper
     checkpoint = path.lift_end - 1
-    path.moves[checkpoint] = replace(path.moves[checkpoint], verify_washer_hold=True)
+    hold_range = (.39 * diameter / .060, .51 * diameter / .060)
+    path.moves[checkpoint] = replace(path.moves[checkpoint], washer_hold_range=hold_range)
     return path.moves

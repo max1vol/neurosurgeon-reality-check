@@ -330,7 +330,8 @@ def stage_submission(source) -> "Path":
     atexit.register(shutil.rmtree, staged, True)
     root = Path(staged) / "submission"
     shutil.copytree(source, root, ignore=shutil.ignore_patterns(
-        "rc_sdk", "Dockerfile", "Dockerfile.legacy", ".git", ".venv", "__pycache__", "scripts", "examples"))
+        "rc_sdk", "Dockerfile", "Dockerfile.legacy", ".git", ".venv", "__pycache__", "scripts", "examples",
+        ".practice", "reality-check-practice", "weights"))
     return root
 
 

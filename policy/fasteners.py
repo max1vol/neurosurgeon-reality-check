@@ -146,7 +146,7 @@ class Waypoint:
     late_retry_pickup: BoltPickup | None = None
     verify_late_retry: bool = False
     m16_centering_limit: float = 0.
-    verify_washer_hold: bool = False
+    washer_hold_range: tuple[float, float] | None = None
     settle_flat_nut_grasp: bool = False
 
 
@@ -700,12 +700,14 @@ def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29)
                   verify_fixture=None, retry_empty_stage=False):
     axis = source.rotation[:, 0]
     initial = frames(q)[5]
-    closing = np.cross(axis, UP)
-    grip = yaw_for_opening(closing, initial)
     flat_axis = axis.copy()
     flat_axis[2] = 0.
+    if np.linalg.norm(flat_axis) < .1:
+        flat_axis = source.rotation[:, 1].copy()
+        flat_axis[2] = 0.
     flat_axis /= np.linalg.norm(flat_axis)
-    if source.mode == "leaning_bolt":
+    grip = yaw_for_opening(np.cross(flat_axis, UP), initial)
+    if source.mode in ("leaning_bolt", "standing_bolt"):
         # Open above the table with the head still tilted down. The wrist
         # housing stays clear while the bolt settles onto its side.
         set_down_axis = np.sqrt(1.0 - .42 ** 2) * flat_axis - .42 * UP
@@ -743,6 +745,8 @@ def lay_bolt_flat(q, source, priors, resting_height=.010, *, spots=((.525, -.29)
 
 
 class FastenerPolicy(Policy):
+    route_fixture_pairs = True
+
     def load(self):
         path = Path(os.environ.get("RC_WEIGHTS_DIR", "/weights")) / "motion.json"
         model = json.loads(path.read_text())
@@ -2165,8 +2169,8 @@ class FastenerPolicy(Policy):
             or self.ordered_nut_pending
         )
 
-    def start(self, obs):
-        self.episode_id = obs["episode_id"]
+    def reset_motion(self, episode_id):
+        self.episode_id = episode_id
         self.commanded = HOME.copy()
         self.moves = []
         self.index = 0
@@ -2207,6 +2211,9 @@ class FastenerPolicy(Policy):
         self.washer_stack_scan = None
         self.m16_rim_shift = None
         self.ordered_nut_pending = False
+
+    def start(self, obs):
+        self.reset_motion(obs["episode_id"])
         if obs["step"] != 0:
             return
         from .head_down_tray import begin, specified_size
@@ -2247,7 +2254,7 @@ class FastenerPolicy(Policy):
     def act(self, obs):
         step = obs["step"]
         new_episode = self.episode_id != obs["episode_id"]
-        if new_episode:
+        if new_episode and self.route_fixture_pairs:
             self.ordered_fixture_reference = None
             self.ordered_fixture = None
             if step == 0 and obs["task_id"] != "bolt_to_tray":
@@ -2496,7 +2503,8 @@ class FastenerPolicy(Policy):
             self.flat_nut_apertures = ()
         if np.max(np.abs(self.commanded - target.q)) <= 1e-5 and (distance < .028 or self.waiting > 45):
             if self.waiting >= target.dwell or settled:
-                if target.verify_washer_hold and (distance >= .028 or not .39 < aperture < .51):
+                if target.washer_hold_range is not None and (
+                        distance >= .028 or not target.washer_hold_range[0] < aperture < target.washer_hold_range[1]):
                     # Keep the uncertain grasp over the source rather than carrying it to the standing bolt.
                     del self.moves[self.index + 1:]
                 elif target.washer_lift_fixture is not None and distance < .028 and aperture < .105:

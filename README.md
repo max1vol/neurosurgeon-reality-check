@@ -60,6 +60,43 @@ python scripts/train_held_nut.py fit --train .practice/held-nut-train.jsonl \
 
 Include `held_nut.json` in the weights snapshot to enable the correction.
 
+### Compare FLUX 3 Action on the UR12e
+
+The FLUX experiment uses the same vision-language planner and approach paths as the composed policy. It takes fresh RGB frames and measured joint and gripper state at selected bolt and nut contacts. It uses up to four learned actions within the nominal contact envelope, then resumes the planned motion. The simulator executes one action every 50 ms.
+
+The Modal jobs use the pinned [BFL training environment](https://github.com/black-forest-labs/flux-action/blob/aea7863fbbbda1e282fa7bde2054e290bf09b3f8/docs/setup.md). In the selected workspace, set `HF_TOKEN` in the `huggingface-token` secret to a credential with read access to the [FLUX 3 Action base](https://huggingface.co/black-forest-labs/flux-3-action-base). Run the data preparation and baseline commands in parallel, then start training once the data index is ready.
+
+```sh
+modal run scripts/modal_flux_ur12e.py::prepare_data
+modal run scripts/modal_flux_ur12e.py::run_baseline --output .practice/flux-baseline-902.jsonl
+modal run --detach scripts/modal_flux_ur12e.py::run_training --steps 3000
+```
+
+The index uses the publisher’s human-teleoperation subset and splits whole episodes by skill. The six arm labels are the next measured joint positions, which approximate the commanded targets. The gripper channel is the logged absolute command. The local composition suite uses separate simulator cases.
+
+When training has exported a checkpoint to the Modal volume, run the paired comparison.
+
+```sh
+modal run scripts/modal_flux_ur12e.py::run_comparison --output .practice/flux-paired-902.jsonl
+```
+
+The evaluator uses the same simulator starts and planner for both policies. It records pickup-height proxies, goal completion and order, protective stops, inference time, and how many FLUX commands the simulator applied. Times exclude HTTP transport.
+
+### Generate the instruction and goal-image dataset
+
+The export contains 40 task templates and 220 public-simulator episodes. It splits by task template and seed, with 156 training episodes from 26 tasks, 24 validation episodes from six tasks, and 40 test episodes from eight newly authored tasks. Related before/after and short/long template pairs stay in the same split. The test set measures generalization to new instructions and task combinations within the public simulator.
+
+With the contestant bundle extracted at `reality-check-practice/` and a configured Modal client, render the data on headless Linux. The gallery command requires Pillow. Use an unused output path for each export.
+
+```sh
+modal run scripts/modal_goal_dataset.py --output .practice/goal-dataset-v1
+python scripts/goal_dataset_gallery.py .practice/goal-dataset-v1
+```
+
+`dataset.jsonl` records the exact instruction, initial proprioception, three RGB start views and three matching goal views per episode. `gallery.html` shows both scenes and lets you switch among the views. Its overview images are for inspection. `tasks.json` contains the simulator definitions for replay using each row's seed and profile. `metadata.json` records the bundle revision and the split counts.
+
+For planner evaluation or training, use `instruction` and the start and goal views under `images` as model inputs. Use `oracle.placements` as the supervised target, treating it as a sequence when `oracle.ordered` is true and as a set otherwise. Placement IDs refer to labeled objects. Predictions can reference objects by their location in the start view or as grounded detections, which can be matched to the labels for scoring. Keep `oracle`, task IDs, and the task specification out of model inputs when measuring visual grounding. The goal images show the settled simulator reference state. Ordered execution and low-level action imitation require rollouts with recorded actions.
+
 ## Check and practice
 
 The official self-test also needs the bundled SDK’s FastAPI and Uvicorn dependencies. The policy uses NumPy, SciPy, and OpenCV, which the published policy image provides.
