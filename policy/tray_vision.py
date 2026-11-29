@@ -75,25 +75,28 @@ def locate_block_washer(obs):
     fixture, _, right = calibration
     wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
     world_to_block = z_rotation(fixture[2])[:2, :2]
-    views = []
+    views, right_rim = [], []
     for name, camera, goal in zip(names, (wrist, right), goals):
         mask = released_part_mask(decode(obs["images"][name]), goal)
         candidates = []
         for part in flat_parts(mask, camera, .117, -.20):
             local = (part.center[:2] - fixture[:2]) @ world_to_block
-            if (-.018 < local[0] < .119 and abs(local[1]) < .11
-                    and .039 < part.span < .083 and .032 < part.width < .074):
-                candidates.append(part)
+            if (-.018 < local[0] < .119 and .039 < part.span < .083 and .032 < part.width < .074):
+                if abs(local[1]) < .110:
+                    candidates.append(part)
+                elif name == "right" and abs(local[1]) < .119:
+                    right_rim.append(part)
         views.append(candidates)
     for part in views[0]:
         if any(np.linalg.norm(part.center - other.center) < .025 for other in views[1]):
             return fixture, part
-    if views[1]:
+    fixed_view_parts = views[1] + right_rim
+    if fixed_view_parts:
         # The wrist can crop a washer on the far edge of the block.
         goal = decode(obs["goal"]["left"])
         left = left_camera(right.focal, fixture, goal)
         shapes = silhouettes(released_part_mask(decode(obs["images"]["left"]), goal))
-        for part in views[1]:
+        for part in fixed_view_parts:
             if not (.048 < part.span < .081 and part.width > .047):
                 continue
             points = left.project(WASHER_GEOMETRY.vertices + part.center)
@@ -181,7 +184,7 @@ def locate_table_washer(obs):
         for shape in silhouettes(mask):
             center = camera.on_plane(shape.center[None, :], TABLE + .0025)[0, :2]
             relative = (center - fixture[:2]) @ world_to_fixture
-            if (6. < shape.radius < 48. and .448 < center[0] < .92 and -.482 < center[1] < .055
+            if (6. < shape.radius < 48. and .448 < center[0] < .92 and -.482 < center[1] < .250
                     and (abs(relative[0]) > .152 or abs(relative[1]) > .141)):
                 candidates.append((center, shape))
         views.append((camera, candidates))

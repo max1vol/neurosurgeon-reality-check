@@ -86,6 +86,26 @@ def source_masks(views):
     return [(camera, silhouettes(changed_pixels(current, goal, 0))) for camera, current, goal in views]
 
 
+def clear_nut_setdowns(obs, centers):
+    _, views = observed_scene(obs)
+    box = np.array([(x, y, z) for x in (-.038, .038) for y in (-.038, .038)
+                    for z in (TABLE, TABLE + .034)])
+    fixed_views = [(camera, neutral_foreground(current)) for camera, current, _ in views[1:]]
+    clear = []
+    for xy in centers:
+        coverage = []
+        for camera, foreground in fixed_views:
+            points = np.rint(camera.project(box + [*xy, 0.])).astype(np.int32)
+            if np.any(points < 0) or np.any(points >= [640, 360]):
+                continue
+            window = np.zeros(foreground.shape, dtype=np.uint8)
+            cv2.fillConvexPoly(window, cv2.convexHull(points), 1)
+            coverage.append(np.mean(foreground[window.astype(bool)]))
+        if coverage and max(coverage) <= .10:
+            clear.append(xy)
+    return clear
+
+
 def locate_staged_part(obs, model, expected):
     fixture, views = observed_scene(obs)
     if fixture is None:

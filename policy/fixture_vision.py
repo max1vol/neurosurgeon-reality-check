@@ -125,6 +125,8 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None, geometry=Non
     if staged is not None:
         modes = modes[:1]
     best = None
+    best_priority = float("inf")
+    generic_bolt = kind == "bolt" and geometry is not None and staged is None
     for camera, shapes in views:
         for shape in shapes:
             for mode in modes:
@@ -153,10 +155,13 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None, geometry=Non
                 if mode == "leaning_bolt":
                     degree_guesses = (30,)
                 elif mode == "flat_bolt":
-                    if staged is None:
-                        degree_guesses = (0, 180)
+                    if staged is not None and staged[1] is not None:
+                        degree_guesses = (staged[1],)
+                    elif staged is not None or generic_bolt:
+                        # Matching-seat tasks can spawn a bolt across the table.
+                        degree_guesses = (0, 90, 180, -90)
                     else:
-                        degree_guesses = (0, 90, 180, -90) if staged[1] is None else (staged[1],)
+                        degree_guesses = (0, 180)
                 elif mode == "edge_nut":
                     degree_guesses = (-90, 0, 90, 180)
                 elif mode == "flat_washer":
@@ -201,7 +206,11 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None, geometry=Non
                         # The taller template can explain a partially visible
                         # flat nut. Require a clearer fit before rolling it.
                         rank += .55
-                    if rank < 4.9 and (best is None or rank < best.error):
+                    priority = rank
+                    if mode == "flat_bolt" and generic_bolt and abs(degrees) == 90:
+                        # Prefer the usual headings unless the perpendicular fit is clearly better.
+                        priority += .55
+                    if rank < 4.9 and priority < best_priority:
                         c, r = part_transform(mode, fit.x, fixture, height)
                         if any(np.linalg.norm(c[:2] - other[:2]) < .039 for other in exclude):
                             continue
@@ -210,6 +219,7 @@ def fit_part(kind, views, fixture, staged=None, survey_camera=None, geometry=Non
                             # toward the illuminated side of the raised nut.
                             c[0] -= .002
                         best = SourcePose(c, r, mode, rank)
+                        best_priority = priority
     return best
 
 
@@ -234,4 +244,10 @@ def locate_fixture_sources(obs, staged=None, parked_images=None, *, staged_nut=N
     else:
         kinds = ("bolt", "nut") if staged is None else ("bolt",)
         poses = {kind: fit_part(kind, views, fixture, staged, survey) for kind in kinds}
+        if staged is None:
+            bolt, nut = poses["bolt"], poses["nut"]
+            if bolt is not None and nut is not None and np.linalg.norm(bolt.center[:2] - nut.center[:2]) < .039:
+                # Both templates may explain the same partially visible part.
+                ambiguous, known = ("nut", bolt) if bolt.error < nut.error else ("bolt", nut)
+                poses[ambiguous] = fit_part(ambiguous, views, fixture, survey_camera=survey, exclude=(known.center,))
     return fixture, {kind: pose for kind, pose in poses.items() if pose is not None}

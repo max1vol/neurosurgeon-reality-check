@@ -11,8 +11,8 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotation
 from .fixture_vision import SourcePose, locate_fixture_sources
-from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, locate_matching_seats, locate_staged_part,
-                          locate_surveyed_bolt, locate_surveyed_nut)
+from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut_setdowns, locate_matching_seats,
+                          locate_staged_part, locate_surveyed_bolt, locate_surveyed_nut)
 from .held_nut import HeldNutModel
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
@@ -30,6 +30,7 @@ UP = np.array([0., 0., 1.])
 
 @dataclass(frozen=True)
 class NutRelease:
+    fixture: np.ndarray
     destination: np.ndarray
     depth: float
     seat_yaw: float
@@ -337,7 +338,8 @@ def build_nut_path(q, fixture, source, motion, park=True, seat=NUT_POCKET):
         if seat == NUT_POCKET:
             cut = path.release_start
             corner_aperture = .378 if source.mode == "edge_nut" else .394
-            switch = NutRelease(target, release_depth, seat_yaw, len(path.moves) - cut, path.q, park, corner_aperture)
+            switch = NutRelease(fixture, target, release_depth, seat_yaw,
+                                len(path.moves) - cut, path.q, park, corner_aperture)
             path.moves[cut] = replace(path.moves[cut], nut_release=switch)
         return path.moves
     return []
@@ -704,7 +706,12 @@ class FastenerPolicy(Policy):
         offset = local - wall
         distance = np.linalg.norm(offset)
         wall_opening = None
-        if .025 < distance < .075:
+        if part.center[1] > .055:
+            if local[0] >= -.125 or distance < .105:
+                return []
+            # Keep the offset pickup angle and release above the block.
+            wall_opening = z_rotation(fixture[2] + .35)[:, 0]
+        elif .025 < distance < .075:
             turn = z_rotation(fixture[2])
             opening = np.array([-part.axis[1], part.axis[0]]) @ turn[:2, :2]
             normal = offset / distance
@@ -998,6 +1005,52 @@ class FastenerPolicy(Policy):
             return []
         return build_bore_path(self.commanded, pickup.fixture, bolt, self.motion, staged=True, retry=True)
 
+    def recover_edge_nut(self, obs, release):
+        aperture = obs["proprio"]["gripper"]
+        if (self.regrasped_edge or obs["task_id"] != "bolt_and_nut_to_fixture"
+                or not .185 < aperture < .275 or obs["step"] >= 650):
+            return False
+
+        remaining = self.moves[self.index + release.replace_count:]
+        if remaining and not release.park:
+            # Rejoin the already planned bolt pickup at its original start pose.
+            rejoin = PathBuilder(HOME)
+            try:
+                rejoin.target(release.finish, 1., 3, .20)
+            except ValueError:
+                return False
+            remaining = rejoin.moves + remaining
+
+        palm, rotation = frames(self.commanded)[4:]
+        axis = np.cross(rotation[:, 1], UP)
+        axis /= np.linalg.norm(axis)
+        high = max(.17, palm[2])
+        centers = np.array([[.78, -.31], [.81, -.26], [.76, -.35]])
+        centers = centers[fixture_clearance(release.fixture, centers) >= .105]
+        for xy in clear_nut_setdowns(obs, centers):
+            for angle in (.8, -.8):
+                tilt = Rotation.from_rotvec(angle * axis).as_matrix() @ rotation
+                place = np.r_[xy, TABLE + .065] - release.depth * tilt[:, 2]
+                # Clear the table with both angled pads as the fingers open.
+                floor = TABLE + .016 - FINGERTIP_OFFSET * min(0., tilt[2, 2]) + .052 * abs(tilt[2, 1])
+                place[2] = max(floor, place[2])
+                clear = np.r_[place[:2], high]
+                builder = PathBuilder(self.commanded)
+                try:
+                    builder.line(np.r_[palm[:2], high], rotation, 0., .16)
+                    builder.line(clear, tilt, 0., .21)
+                    builder.line(place, tilt, 0., .10)
+                    builder.target(builder.q, .77, 15, .20)
+                    builder.line(clear, tilt, .77, .16)
+                    builder.target(HOME, 1., 8, .20)
+                except ValueError:
+                    continue
+                self.regrasped_edge = True
+                self.nut_stage = NutStage(release.fixture, xy, remaining)
+                self.moves[self.index:] = builder.moves
+                return True
+        return False
+
     def resume_nut_stage(self, obs):
         stage = self.nut_stage
         self.nut_stage = None
@@ -1026,7 +1079,7 @@ class FastenerPolicy(Policy):
     def needs_camera_refresh(self):
         if self.index < len(self.moves):
             release = self.moves[self.index].nut_release
-            return self.held_nut_model is not None and release is not None and release.depth == .127
+            return release is not None
         return (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
@@ -1044,6 +1097,7 @@ class FastenerPolicy(Policy):
         self.tracking_errors = 0
         self.recovery_target = None
         self.actions = {}
+        self.regrasped_edge = False
         self.initial_right = None
         self.staged_bolt = None
         self.fixture_scan = None
@@ -1138,6 +1192,8 @@ class FastenerPolicy(Policy):
                 self.retry_empty_staged_pickup(pickup)
             elif (empty or wrong_end) and obs["step"] < 775:
                 self.retreat_after_missed_pickup(pickup, wrong_end)
+            target = self.moves[self.index]
+        if target.nut_release is not None and self.recover_edge_nut(obs, target.nut_release):
             target = self.moves[self.index]
         if target.nut_release is not None:
             release = target.nut_release
