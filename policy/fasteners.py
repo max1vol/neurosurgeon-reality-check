@@ -208,7 +208,7 @@ def axis_orientation(part, kind):
 
 
 def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True, wall_opening=None,
-                check_washer_lift=False):
+                check_washer_lift=False, approach_open=1.):
     kind, skill, part, seat = item
     motion = priors[skill]
     speed = float(np.clip(motion["travel_m_s"], .12, .27))
@@ -238,8 +238,10 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
     else:
         pick[2] = max(TABLE + FINGERTIP_OFFSET + .004, pick[2] + GRASP_OFFSET)
     above = pick + [0, 0, max(.095, min(.17, motion["lift_m"]))]
-    builder.pose(above, grip_rot, 1., speed)
-    builder.line(pick, grip_rot, 1., min(speed, .115))
+    if approach_open < 1.:
+        builder.target(builder.q, approach_open, 12, speed)
+    builder.pose(above, grip_rot, approach_open, speed)
+    builder.line(pick, grip_rot, approach_open, min(speed, .115))
     builder.target(builder.q, 0., motion["close_steps"], speed)
     builder.line(above, grip_rot, 0., min(speed, .15))
 
@@ -323,13 +325,13 @@ def fixture_clearance(fixture, xy):
     return np.linalg.norm(local - block, axis=-1)
 
 
-def pickup_crosses_fixture(start, end, opening, fixture):
-    if np.max(np.abs(start - HOME)) < .01:
+def pickup_crosses_fixture(start, end, opening, fixture, *, check_home=False):
+    if not check_home and np.max(np.abs(start - HOME)) < .01:
         return False
     span = .032 + .055 * opening
     pads = np.array([(x, y, z) for x in (-.018, 0., .018) for y in (-span, span)
                      for z in (.105, .141)])
-    for fraction in np.linspace(0., 1., 15):
+    for fraction in np.linspace(0., 1., 31 if check_home else 15):
         palm, grip = frames(start + fraction * (end - start))[4:]
         projected = palm + pads @ grip.T
         low = projected[:, 2] < BLOCK_TOP + .010

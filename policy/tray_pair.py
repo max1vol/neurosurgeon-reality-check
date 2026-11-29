@@ -15,6 +15,7 @@ from .vision import Part, decode, fixture_transform, neutral_foreground, wrist_c
 
 MODELS = {model.size: model for model in SEATS if model.kind == "bolt"}
 SLOTS = ((-.0735, -.0555), (-.0735, .0555))
+NEAR_PICKUP_OPENING = .62
 BOLT = r"m(?:16(?:\s*[x×]\s*50)?|24(?:\s*[x×]\s*70)?)"
 INTENT = re.compile(
     rf"(?:put|place|move|set|lay) (?:both )?(?:the )?(?P<first>{BOLT})(?P<lead> bolt)?"
@@ -91,7 +92,7 @@ def first_source(masks, fixture):
     model = MODELS[16]
     source = fit_part("bolt", masks, fixture, geometry=model.geometry)
     if (source is None or source.mode != "flat_bolt" or source.error > 4.3
-            or arm.fixture_clearance(fixture, source.center[:2]) < .105):
+            or arm.fixture_clearance(fixture, source.center[:2]) < .085):
         return None, False
     errors = silhouette_errors(source, model, masks)
     competing = competing_size_error(16, masks, fixture, source, .046, .040)
@@ -196,15 +197,39 @@ def close_confirmation(obs, size, scan):
             min(wrist_fits, key=lambda source: source.error, default=None), camera.origin)
 
 
+def clear_small_pickup(q, fixture, moves):
+    # The first waypoint closes the empty jaws in place. Check the full opening
+    # there and the narrowed envelope through descent and the first high lift.
+    if arm.pickup_crosses_fixture(q, moves[0].q, 1., fixture, check_home=True):
+        return False
+    previous = moves[0].q
+    closed = False
+    for move in moves[1:]:
+        if arm.pickup_crosses_fixture(previous, move.q, NEAR_PICKUP_OPENING + .05, fixture, check_home=True):
+            return False
+        closed |= move.gripper == 0.
+        if closed and arm.frames(move.q)[4][2] >= .150:
+            return True
+        previous = move.q
+    return False
+
+
 def place(q, fixture, size, source, slot, motion):
     geometry = MODELS[size].geometry.vertices
     heights = (geometry @ source.rotation.T)[:, 2] + source.center[2]
     part = Part(source.center, source.rotation[:, 0], .024 if size == 16 else .036,
                 np.ptp(geometry[:, 0]), heights.min(), heights.max(), 1.)
+    near_fixture = size == 16 and arm.fixture_clearance(fixture, source.center[:2]) < .105
+    if near_fixture:
+        local = (source.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
+        if local[0] <= .125:
+            return []
     try:
-        return arm.build_skill(q, fixture, ("bolt", "bolt_to_tray", part, slot), motion)
+        moves = arm.build_skill(q, fixture, ("bolt", "bolt_to_tray", part, slot), motion,
+                                approach_open=NEAR_PICKUP_OPENING if near_fixture else 1.)
     except ValueError:
         return []
+    return moves if not near_fixture or clear_small_pickup(q, fixture, moves) else []
 
 
 def focus(q, expected, oblique=False):
@@ -223,6 +248,8 @@ def begin(q, obs, motion):
     if source is None:
         return [], None
     if not confirmed:
+        if arm.fixture_clearance(fixture, source.center[:2]) < .105:
+            return [], None
         moves = focus(q, source.center)
         return (moves, TrayPairScan(fixture, order, None, expected=source.center)) if moves else ([], None)
     moves = place(q, fixture, 16, source, SLOTS[order.index(16)], motion)
