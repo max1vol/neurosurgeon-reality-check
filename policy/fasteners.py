@@ -135,7 +135,7 @@ def axis_orientation(part, kind):
     return axis if part.asymmetry >= 0 else -axis
 
 
-def build_skill(q, fixture, item, priors, approach_tilt=0.):
+def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True):
     kind, skill, part, seat = item
     motion = priors[skill]
     speed = float(np.clip(motion["travel_m_s"], .12, .27))
@@ -143,7 +143,7 @@ def build_skill(q, fixture, item, priors, approach_tilt=0.):
     axis = axis_orientation(part, kind)
     initial = frames(q)[5]
     opening = np.array([-axis[1], axis[0], 0.])
-    if kind == "washer":
+    if kind == "washer" and align_washer:
         # A round washer can be picked at its release angle.
         opening = np.array([-np.sin(fixture[2]), np.cos(fixture[2]), 0.])
     if kind == "bolt" and abs(axis[2]) > .70:
@@ -518,8 +518,29 @@ class FastenerPolicy(Policy):
                     except ValueError:
                         continue
                     moves.extend(path)
+                    if kind == "washer":
+                        self.washer_retry_pending = True
                     break
         return moves
+
+    def retry_washer(self, obs):
+        self.washer_retry_pending = False
+        if obs["step"] > 850:
+            return []
+        fixture, parts = locate(obs)
+        if fixture is None:
+            return []
+        items = requested_skills(obs["instruction"], parts)
+        if len(items) != 1 or items[0][0] != "washer":
+            return []
+        part = items[0][2]
+        local = (part.center[:2] - fixture[:2]) @ z_rotation(fixture[2])[:2, :2]
+        if abs(local[0]) < .155 and abs(local[1]) < .145:
+            return []
+        try:
+            return build_skill(self.commanded, fixture, items[0], self.motion, align_washer=False)
+        except ValueError:
+            return []
 
     def matching_seat_moves(self, obs):
         fixture, items = locate_matching_seats(obs)
@@ -617,7 +638,7 @@ class FastenerPolicy(Policy):
     def needs_camera_refresh(self):
         return self.index >= len(self.moves) and (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
-            or self.nut_stage is not None or self.bore_stage is not None
+            or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
         )
 
     def start(self, obs):
@@ -635,6 +656,7 @@ class FastenerPolicy(Policy):
         self.fixture_scan = None
         self.nut_stage = None
         self.bore_stage = None
+        self.washer_retry_pending = False
         if obs["step"] != 0:
             return
         self.moves = self.plan(obs)
@@ -696,6 +718,9 @@ class FastenerPolicy(Policy):
                 self.moves = build_bore_path(self.commanded, fixture, sources["bolt"], self.motion, staged=True)
             elif fixture is not None:
                 self.moves = self.survey_fixture(obs, fixture, {}, staged)
+        if self.index >= len(self.moves) and self.washer_retry_pending:
+            self.moves = self.retry_washer(obs)
+            self.index = 0
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
         target = self.moves[self.index]
@@ -727,6 +752,7 @@ class FastenerPolicy(Policy):
             self.fixture_scan = None
             self.nut_stage = None
             self.bore_stage = None
+            self.washer_retry_pending = False
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
