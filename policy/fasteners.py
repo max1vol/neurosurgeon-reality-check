@@ -27,6 +27,7 @@ from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm
 from .tray_pair import begin as begin_tray_pair, finish as finish_tray_pair, requested_pair
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
 from .vision import Part, fixture_transform, locate, wrist_camera
+from . import washer_stack
 
 TRAY = (-.0735, 0.)
 SMALL_BORE = (.0072, .0035)
@@ -135,6 +136,7 @@ class Waypoint:
     late_retry_pickup: BoltPickup | None = None
     verify_late_retry: bool = False
     m16_centering_limit: float = 0.
+    verify_washer_hold: bool = False
 
 
 def action(delta, gripper):
@@ -744,6 +746,11 @@ class FastenerPolicy(Policy):
     def plan(self, obs, initial_right=None):
         instruction = obs["instruction"].lower()
         task_id = obs.get("task_id")
+        if washer_stack.requested(instruction):
+            if initial_right is not None:
+                return []
+            moves, self.washer_stack_scan = washer_stack.begin(self.commanded, obs, self.motion["bolt_to_tray"])
+            return moves
         if "tray" in instruction and requested_pair(instruction):
             if initial_right is not None:
                 return []
@@ -1913,6 +1920,7 @@ class FastenerPolicy(Policy):
             or self.tray_backgrounds is not None or self.washer_scan is not None or self.mixed_bore is not None
             or self.tray_nut_search is not None or self.standing_tray_scan is not None
             or self.tray_pair_scan is not None or self.mixed_bolt_bore is not None or self.mixed_nuts is not None
+            or self.washer_stack_scan is not None
         )
 
     def start(self, obs):
@@ -1948,6 +1956,7 @@ class FastenerPolicy(Policy):
         self.tray_pair_scan = None
         self.mixed_bolt_bore = None
         self.mixed_nuts = None
+        self.washer_stack_scan = None
         if obs["step"] != 0:
             return
         from .head_down_tray import begin, specified_size
@@ -1984,6 +1993,10 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.standing_tray_scan is not None:
             from .head_down_tray import finish
             self.moves, self.standing_tray_scan = finish(self.commanded, obs, self.standing_tray_scan, self.motion)
+            self.index = 0
+        if self.index >= len(self.moves) and self.washer_stack_scan is not None:
+            self.moves, self.washer_stack_scan = washer_stack.finish(
+                self.commanded, obs, self.washer_stack_scan, self.motion["bolt_to_tray"])
             self.index = 0
         if self.index >= len(self.moves) and self.mixed_nuts is not None:
             self.moves, self.mixed_nuts = mixed_nuts.finish(self, obs, self.mixed_nuts)
@@ -2161,6 +2174,7 @@ class FastenerPolicy(Policy):
             self.tray_pair_scan = None
             self.mixed_bolt_bore = None
             self.mixed_nuts = None
+            self.washer_stack_scan = None
             return action(delta, self.gripper)
         delta = step_towards(self.commanded, target.q, target.speed)
         self.commanded += delta
@@ -2168,8 +2182,11 @@ class FastenerPolicy(Policy):
         distance = np.max(np.abs(target.q - measured))
         if np.max(np.abs(self.commanded - target.q)) <= 1e-5 and (distance < .028 or self.waiting > 45):
             if self.waiting >= target.dwell:
-                if (target.washer_lift_fixture is not None and distance < .028
-                        and obs["proprio"]["gripper"] < .105):
+                aperture = obs["proprio"]["gripper"]
+                if target.verify_washer_hold and (distance >= .028 or not .39 < aperture < .51):
+                    # Keep the uncertain grasp over the source rather than carrying it to the standing bolt.
+                    del self.moves[self.index + 1:]
+                elif target.washer_lift_fixture is not None and distance < .028 and aperture < .105:
                     self.park_after_empty_washer(target.washer_lift_fixture)
                 self.index += 1
                 self.waiting = 0
