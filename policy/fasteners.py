@@ -1978,6 +1978,7 @@ class FastenerPolicy(Policy):
         self.mixed_nuts = None
         self.mixed_tray = None
         self.washer_stack_scan = None
+        self.m16_rim_shift = None
         if obs["step"] != 0:
             return
         from .head_down_tray import begin, specified_size
