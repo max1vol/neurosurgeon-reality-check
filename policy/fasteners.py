@@ -356,6 +356,16 @@ def pickup_crosses_fixture(start, end, opening, fixture, *, check_home=False):
     return False
 
 
+def tray_pickup_overlaps_block(q, fixture, path, opening):
+    for waypoint in path:
+        if waypoint.gripper == 0.:
+            break
+        if pickup_crosses_fixture(q, waypoint.q, opening, fixture, check_home=True):
+            return True
+        q = waypoint.q
+    return False
+
+
 def clear_pickup_waypoint(start, hover, opening, fixture, pick):
     palm, grip = frames(start)[4:]
     for fraction in (.65, .85, 1.):
@@ -819,6 +829,8 @@ class FastenerPolicy(Policy):
             if moves:
                 return moves
         fixture, targets = locate(obs, initial_right, self.pose_model)
+        if initial_right is not None and self.blocked_tray_images is not None:
+            return self.rescan_blocked_tray_pickup(obs, initial_right, fixture, targets)
         moves = []
         if fixture is not None:
             for item in requested_skills(obs["instruction"], targets):
@@ -842,11 +854,47 @@ class FastenerPolicy(Policy):
                                            tilt, check_washer_lift=check_lift)
                     except ValueError:
                         continue
+                    if (initial_right is None and task_id == "bolt_to_tray" and kind == "bolt"
+                            and part.span >= .100 and abs(part.axis[2]) < .45
+                            and fixture_clearance(fixture, part.center[:2]) < .075
+                            and tray_pickup_overlaps_block(self.commanded, fixture, path, 1.)
+                            and tray_pickup_overlaps_block(self.commanded, fixture, path, .58)):
+                        self.blocked_tray_images = obs["images"].copy()
+                        return []
                     moves.extend(path)
                     if kind == "washer":
                         self.washer_retry_pending = True
                     break
         return moves
+
+    def rescan_blocked_tray_pickup(self, obs, initial_right, fixture, targets):
+        backgrounds = self.blocked_tray_images
+        self.blocked_tray_images = None
+        if fixture is None or len(targets) != 1:
+            return []
+        flat = targets[0]
+        if abs(flat.axis[2]) >= .45 or fixture_clearance(fixture, flat.center[:2]) >= .075:
+            return []
+
+        # The elevated wrist and original tripod view can resolve a tall source
+        # whose low projection incorrectly puts the open fingers into the block.
+        _, spatial = locate(obs, initial_right, pose_model=lambda features: True)
+        if len(spatial) != 1:
+            return []
+        bolt = spatial[0]
+        if (not .64 <= abs(bolt.axis[2]) < .90 or not .110 <= bolt.span <= .160
+                or not .065 < bolt.width <= .085 or bolt.top <= TABLE + .075
+                or np.linalg.norm(bolt.center[:2] - flat.center[:2]) > .055):
+            return []
+        try:
+            path = build_skill(self.commanded, fixture, ("bolt", "bolt_to_tray", bolt, TRAY),
+                               self.motion, .87)
+        except ValueError:
+            return []
+        if tray_pickup_overlaps_block(self.commanded, fixture, path, 1.):
+            return []
+        self.tray_backgrounds = backgrounds
+        return path
 
     def start_mixed_washer_bore(self, mixed):
         if mixed is None:
@@ -1988,6 +2036,7 @@ class FastenerPolicy(Policy):
         self.mixed_bore = None
         self.tray_nut_search = None
         self.tray_backgrounds = None
+        self.blocked_tray_images = None
         self.standing_tray_scan = None
         self.tray_pair_scan = None
         self.mixed_bolt_bore = None
@@ -2217,6 +2266,7 @@ class FastenerPolicy(Policy):
             self.mixed_bore = None
             self.tray_nut_search = None
             self.tray_backgrounds = None
+            self.blocked_tray_images = None
             self.standing_tray_scan = None
             self.tray_pair_scan = None
             self.mixed_bolt_bore = None
