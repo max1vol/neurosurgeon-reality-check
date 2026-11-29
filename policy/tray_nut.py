@@ -96,6 +96,16 @@ def nut_silhouette_errors(source, model, masks):
     return sorted(errors)
 
 
+def confirm_flat_nut_from_fixed_views(obs, fixture, model, center):
+    _, views = observed_scene(obs)
+    masks = source_masks(views[1:])
+    source = fit_part("nut", masks, fixture, staged=(center, None), geometry=model.geometry)
+    if source is None or source.error >= 3.8 or np.linalg.norm(source.center[:2] - center) >= .043:
+        return None
+    errors = nut_silhouette_errors(source, model, masks)
+    return source if len(errors) >= 2 and errors[1] < 4.3 else None
+
+
 def identify_tray_nut(obs, requested_size, tray):
     fixture, views = observed_scene(obs)
     if fixture is None:

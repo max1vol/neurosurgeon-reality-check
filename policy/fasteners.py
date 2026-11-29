@@ -17,7 +17,8 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, clear_nut
 from .held_nut import HeldNutModel
 from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
-from .tray_nut import TrayNutSearch, confirm_tray_nut, identify_tray_nut, requested_tray_nut
+from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm_tray_nut, identify_tray_nut,
+                       requested_tray_nut)
 from .tray_vision import locate_block_washer, locate_edge_washer, locate_perched_bolt, locate_table_washer
 from .vision import Part, fixture_transform, locate, wrist_camera
 
@@ -49,6 +50,7 @@ class NutStage:
     center: np.ndarray
     remaining: list["Waypoint"]
     parked_images: dict[str, str] | None = None
+    park_before_rescan: "Waypoint | None" = None
 
 
 @dataclass(frozen=True)
@@ -1275,11 +1277,13 @@ class FastenerPolicy(Policy):
                     builder.line(place, tilt, 0., .10)
                     builder.target(builder.q, .77, 15, .20)
                     builder.line(clear, tilt, .77, .16)
-                    builder.target(HOME, 1., 8, .20)
+                    # Keep the checked park route available for the usual wrist rescan.
+                    park = PathBuilder(builder.q)
+                    park.target(HOME, 1., 8, .20)
                 except ValueError:
                     continue
                 self.regrasped_edge = True
-                self.nut_stage = NutStage(release.fixture, xy, remaining)
+                self.nut_stage = NutStage(release.fixture, xy, remaining, park_before_rescan=park.moves[0])
                 self.moves[self.index:] = builder.moves
                 return True
         return False
@@ -1287,6 +1291,14 @@ class FastenerPolicy(Policy):
     def resume_nut_stage(self, obs):
         stage = self.nut_stage
         self.nut_stage = None
+        if stage.park_before_rescan is not None:
+            nut = confirm_flat_nut_from_fixed_views(obs, stage.fixture, M30_POCKET_MODEL, stage.center)
+            if nut is not None:
+                moves = build_nut_path(self.commanded, stage.fixture, nut, self.motion["nut_to_fixture"])
+                if moves:
+                    return moves + stage.remaining
+            self.nut_stage = replace(stage, park_before_rescan=None)
+            return [stage.park_before_rescan]
         _, sources = locate_fixture_sources(obs, parked_images=stage.parked_images, staged_nut=stage.center)
         nut = sources.get("nut")
         moves = []
