@@ -180,7 +180,10 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
         pick_offset = part.center[2] - pick[2]
         release_z = TABLE + (.035 if kind == "washer" else .022 + .5 * (part.top - part.bottom))
         release = np.array([*zone[:2], max(TABLE + .17, release_z - pick_offset)])
-        if kind == "bolt" and abs(axis[2]) > .60 and approach_tilt:
+        if part.flat_tray_release:
+            # Leave extra clearance above the tray wall for the uncertain grasp offset.
+            release[2] = max(release[2], TABLE + .022 + FINGERTIP_OFFSET + .09)
+        elif kind == "bolt" and abs(axis[2]) > .60 and approach_tilt:
             tray_direction = tray_long if axis @ tray_long >= 0 else -tray_long
             rotation_axis = np.cross(axis, tray_direction)
             rotation_axis /= np.linalg.norm(rotation_axis)
@@ -506,7 +509,7 @@ class FastenerPolicy(Policy):
                     if relative[0] < .178 and abs(relative[1]) < .13:
                         continue
                     tilts = (.49, .68, .36, .87)
-                elif kind == "bolt" and abs(part.axis[2]) > .60:
+                elif kind == "bolt" and abs(part.axis[2]) > .60 and not part.flat_tray_release:
                     # A slightly leaning estimate needs more rotation to land
                     # along the tray. Leave more vertical room for that turn.
                     tilts = (.87, .55, .70, 0.) if .905 < abs(part.axis[2]) < .978 else (.55, .70, 0.)
