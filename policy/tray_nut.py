@@ -206,8 +206,10 @@ def parked_m36_rival(source, fixture, masks, views):
     x, y = expected = source.center[:2]
     if not (.50 < x < .799 and -.532 < y < -.310):
         return False
-    if (competing_m36_in_mask(fixture, expected, masks)
-            or competing_m36_in_mask(fixture, expected, darker_nut_masks(views))):
+    if competing_m36_in_mask(fixture, expected, masks):
+        return True
+    if (competing_m36_in_mask(fixture, expected, darker_nut_masks(views))
+            and not clear_m30_in_steel_masks(fixture, expected, views)):
         return True
     neutral, bright = [], []
     for camera, frame, _ in views:
@@ -218,6 +220,22 @@ def parked_m36_rival(source, fixture, masks, views):
     if competing_m36_in_mask(fixture, expected, neutral) or competing_m36_in_mask(fixture, expected, bright):
         return True
     return clipped_m36_at(source, clipped_nut_views(masks[1:]))
+
+
+def clear_m30_in_steel_masks(fixture, expected, views):
+    steel_masks = []
+    for camera, frame, _ in views:
+        blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
+        tight_steel = (np.mean(frame, axis=2) > 87) & (blue >= red - 5) & (np.ptp(frame, axis=2) < 22)
+        steel_masks.append((camera, silhouettes(tight_steel)))
+    target = parked_nut_fit(M30_POCKET_MODEL, fixture, expected, steel_masks)
+    if target is None or target.error >= 1.7 or np.linalg.norm(target.center[:2] - expected) >= .015:
+        return False
+    errors = nut_silhouette_errors(target, M30_POCKET_MODEL, steel_masks)
+    if len(errors) != 3 or errors[-1] >= 2.15:
+        return False
+    rival = parked_nut_fit(M36_MODEL, fixture, expected, steel_masks)
+    return rival is None or rival.error > target.error + .85
 
 
 def competing_m36_in_mask(fixture, expected, masks):
