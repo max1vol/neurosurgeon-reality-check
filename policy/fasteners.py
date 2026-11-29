@@ -876,9 +876,13 @@ class FastenerPolicy(Policy):
                 sources[part] = estimate
         if kind == "bolt":
             refined = locate_surveyed_bolt(obs, fixture, M16_BORE_MODEL, prior.center)
-            if (refined is not None and refined.error <= 2.65
-                    and np.linalg.norm(refined.center[:2] - prior.center[:2]) < .042):
-                sources["bolt"] = refined
+            if refined is not None:
+                # Two agreeing directions can support a center correction even when the wrist silhouette is imperfect.
+                agreement = np.dot(refined.rotation[:, 0], prior.rotation[:, 0])
+                error_limit = 3.60 if agreement > .91 else 2.65
+                if (refined.error <= error_limit
+                        and np.linalg.norm(refined.center[:2] - prior.center[:2]) < .042):
+                    sources["bolt"] = refined
         elif kind == "nut":
             refined = locate_surveyed_nut(obs, fixture, M30_POCKET_MODEL, prior.center)
             if (refined is not None and refined.error + .15 < prior.error
