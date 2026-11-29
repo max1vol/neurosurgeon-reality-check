@@ -1,10 +1,36 @@
+# Operating system metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+__MACOSX/
+Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+
+# Editor swap and backup files
+*.swp
+*.swo
+*~
+
+# Python caches and build outputs
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
 build/
+dist/
 *.egg-info/
 .venv/
 venv/
+
+# Local practice files and the downloaded contestant bundle
 .practice/
+/reality-check-practice/
 
 # NEVER commit weights to this repo — they live on Hugging Face.
 weights/
