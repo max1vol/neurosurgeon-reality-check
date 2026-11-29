@@ -724,7 +724,19 @@ class FastenerPolicy(Policy):
     def resume_mixed_washer_bore(self, obs):
         mixed = self.mixed_bore
         self.mixed_bore = None
-        source = confirm_mixed_bore(obs, mixed)
+        if mixed.close_view:
+            source = locate_surveyed_bolt(obs, mixed.fixture, M16_BORE_MODEL, mixed.bolt.center)
+            if (source is None or source.error > 3.55
+                    or np.linalg.norm(source.center[:2] - mixed.bolt.center[:2]) > .028
+                    or source.rotation[:, 0] @ mixed.bolt.rotation[:, 0] < .88):
+                return []
+        else:
+            source = confirm_mixed_bore(obs, mixed)
+            if source is None and obs["step"] < 740:
+                view = centered_survey(self.commanded, mixed.bolt.center, .25, ([.44, -.52], [.83, -.04]))
+                if view:
+                    self.mixed_bore = replace(mixed, close_view=True)
+                    return view
         if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
             return []
         return self.matching_moves(self.commanded, mixed.fixture, [(M16_BORE_MODEL, source)])
