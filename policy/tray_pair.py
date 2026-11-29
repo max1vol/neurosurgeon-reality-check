@@ -157,7 +157,8 @@ def close_confirmation(obs, size, scan):
     gray = np.mean(frame, axis=2)
     blue, _, red = frame.astype(np.int16).transpose(2, 0, 1)
     chroma = np.ptp(frame, axis=2)
-    masks = (neutral_foreground(frame) & (gray > 112),
+    neutral = neutral_foreground(frame)
+    masks = (neutral & (gray > 112),
              (gray > 90) & (blue >= red - 4) & (chroma < 19),
              (gray > 82) & (blue >= red - 5) & (chroma < 22))
     _, views = observed_scene(obs)
@@ -165,9 +166,14 @@ def close_confirmation(obs, size, scan):
     model = MODELS[size]
     wrist_views = [[(camera, silhouettes(mask))] for mask in masks]
     larger = []
-    if size == 24:
-        # A fragment in one mask can fit M24 while a different mask shows the whole M30.
-        larger = [fit_near(MODELS[30], wrist, scan.fixture, scan.expected, .093) for wrist in wrist_views]
+    if size in (16, 24):
+        # A fragment in one mask can fit a smaller bolt while another mask shows the whole part.
+        larger_model = MODELS[24 if size == 16 else 30]
+        larger_views = wrist_views
+        if size == 16:
+            # The lower contrast threshold preserves the far end of some M24 shafts.
+            larger_views = wrist_views + [[(camera, silhouettes(neutral & (gray > 91)))]]
+        larger = [fit_near(larger_model, wrist, scan.fixture, scan.expected, .093) for wrist in larger_views]
         larger = [fit for fit in larger if fit is not None and fit.error < 3.25]
     wrist_fits, confirmed = [], []
     distinct_view = scan.viewpoint is not None and np.linalg.norm(camera.origin - scan.viewpoint) >= .055
