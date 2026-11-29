@@ -120,7 +120,6 @@ def confirm_mixed_bore(obs, plan):
 
     def consistent(source):
         return (source is not None and np.linalg.norm(source.center - plan.bolt.center) < .042
-                and source.rotation[:, 0] @ plan.bolt.rotation[:, 0] >= .88
                 and corroborated_m16(source, views))
 
     if len(seats) == 1:
