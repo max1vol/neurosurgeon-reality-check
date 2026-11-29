@@ -5,7 +5,7 @@ from scipy import ndimage
 
 from .arm import TABLE, z_rotation
 from .fixture_vision import left_camera
-from .vision import Part, calibrate, cyan, decode, fixture_transform, mask_at, wrist_camera
+from .vision import Part, calibrate, cyan, decode, fixture_transform, flat_parts, mask_at, wrist_camera
 
 TRAY_GRID = np.stack(np.meshgrid(np.arange(-.17, -.026, .004), np.arange(-.15, .151, .004),
                                  np.arange(TABLE + .013, TABLE + .091, .004), indexing="ij"), axis=-1)
@@ -60,5 +60,30 @@ def locate_perched_bolt(obs, backgrounds, tray_center):
             if center[2] < TABLE + .032 or np.all(extent < TRAY_HALF - .011):
                 continue
             part = Part(center, axis, width, span, float(cloud[:, 2].min()), float(cloud[:, 2].max()), 0.)
+            return fixture, part
+    return fixture, None
+
+
+def locate_block_washer(obs):
+    names = ("wrist", "right")
+    goals = [decode(obs["goal"][name]) for name in names]
+    calibration = calibrate(*goals)
+    if calibration is None:
+        return None, None
+    fixture, _, right = calibration
+    wrist = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
+    world_to_block = z_rotation(fixture[2])[:2, :2]
+    views = []
+    for name, camera, goal in zip(names, (wrist, right), goals):
+        mask = released_part_mask(decode(obs["images"][name]), goal)
+        candidates = []
+        for part in flat_parts(mask, camera, .117, -.20):
+            local = (part.center[:2] - fixture[:2]) @ world_to_block
+            if (-.018 < local[0] < .119 and abs(local[1]) < .11
+                    and .039 < part.span < .083 and .032 < part.width < .074):
+                candidates.append(part)
+        views.append(candidates)
+    for part in views[0]:
+        if any(np.linalg.norm(part.center - other.center) < .025 for other in views[1]):
             return fixture, part
     return fixture, None

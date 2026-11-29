@@ -13,7 +13,7 @@ from .arm import HOME, TABLE, down, frames, safe, solve, step_towards, z_rotatio
 from .fixture_vision import SourcePose, locate_fixture_sources
 from .goal_vision import SeatModel, locate_matching_seats, locate_staged_part, locate_surveyed_bolt
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
-from .tray_vision import locate_perched_bolt
+from .tray_vision import locate_block_washer, locate_perched_bolt
 from .vision import fixture_transform, locate, wrist_camera
 
 TRAY = (-.0735, 0.)
@@ -170,7 +170,7 @@ def build_skill(q, fixture, item, priors, approach_tilt=0., *, align_washer=True
     grip_rot = yaw_for_opening(opening, initial)
     pick = part.center.copy()
     if kind == "washer":
-        pick[2] = TABLE + .134
+        pick[2] = part.center[2] + .131
     elif skill == "bolt_to_fixture":
         pivot = np.cross(axis, [0., 0., 1.])
         pivot /= np.linalg.norm(pivot)
@@ -641,6 +641,18 @@ class FastenerPolicy(Policy):
         except ValueError:
             return []
 
+    def retry_block_washer(self, obs):
+        if obs["step"] > 850 or obs.get("task_id") != "bolt_to_tray":
+            return []
+        fixture, part = locate_block_washer(obs)
+        if part is None:
+            return []
+        try:
+            item = ("washer", "bolt_to_tray", part, TRAY)
+            return build_skill(self.commanded, fixture, item, self.motion, align_washer=False)
+        except ValueError:
+            return []
+
     def matching_seat_moves(self, obs):
         fixture, items = locate_matching_seats(obs)
         for index, (seat, source) in enumerate(items):
@@ -923,7 +935,7 @@ class FastenerPolicy(Policy):
             self.moves = self.retry_perched_bolt(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.washer_retry_pending:
-            self.moves = self.retry_washer(obs)
+            self.moves = self.retry_washer(obs) or self.retry_block_washer(obs)
             self.index = 0
         if self.index >= len(self.moves) and self.bolt_retry is not None:
             self.moves = self.retry_bolt_pickup(obs)
