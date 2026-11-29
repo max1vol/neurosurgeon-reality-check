@@ -125,6 +125,13 @@ class BoltRetry:
     high_views: tuple[tuple[str, list[float]], ...] | None = None
 
 
+@dataclass
+class WasherCarry:
+    fixture: np.ndarray
+    held_steps: int = 0
+    empty_steps: int = 0
+
+
 @dataclass(frozen=True)
 class Waypoint:
     q: np.ndarray
@@ -1108,7 +1115,7 @@ class FastenerPolicy(Policy):
         except ValueError:
             return []
 
-    def retry_washer(self, obs):
+    def retry_washer(self, obs, *, dropped_near=None):
         self.washer_retry_pending = False
         if obs["step"] > 850:
             return []
@@ -1120,12 +1127,17 @@ class FastenerPolicy(Policy):
         confirmed_table = False
         if obs.get("task_id") == "bolt_to_tray":
             center = locate_table_washer(obs)
+            if dropped_near is not None and (part is None or center is None
+                                             or np.linalg.norm(part.center[:2] - center) > .012
+                                             or np.linalg.norm(center - dropped_near) > .20):
+                return []
             confirmed_table = (part is not None and center is not None
                                and np.linalg.norm(part.center[:2] - center) <= .007)
             if center is not None and not confirmed_table:
                 axis = np.array([.013, 1., 0.]) if part is None else part.axis
                 part = Part(np.r_[center, TABLE + .003], axis, .060, .060, TABLE, TABLE + .006, 0.)
-            elif part is not None and obs["step"] < 520 and fixture_clearance(fixture, part.center[:2]) > .105:
+            elif (dropped_near is None and part is not None and obs["step"] < 520
+                  and fixture_clearance(fixture, part.center[:2]) > .105):
                 camera = wrist_camera(np.asarray(obs["proprio"]["joint_pos"]))
                 px, py = camera.project(part.center)
                 if not (20. <= px <= 620. and 20. <= py <= 340.):
@@ -1159,10 +1171,44 @@ class FastenerPolicy(Policy):
         # Grasp it at the tray release yaw, so the wrist can keep that angle throughout.
         align_washer = confirmed_table and distance >= .105 and wall_opening is None
         try:
-            return build_skill(self.commanded, fixture, item, self.motion, align_washer=align_washer,
-                               wall_opening=wall_opening)
+            moves = build_skill(self.commanded, fixture, item, self.motion, align_washer=align_washer,
+                                wall_opening=wall_opening)
         except ValueError:
             return []
+        if dropped_near is not None:
+            return [] if tray_pickup_overlaps_block(self.commanded, fixture, moves, 1.) else moves
+        if align_washer:
+            self.washer_carry = WasherCarry(fixture)
+        return moves
+
+    def check_washer_carry(self, obs):
+        carry = self.washer_carry
+        target = self.moves[self.index]
+        if self.gripper != 0.:
+            return
+        if target.gripper != 0.:
+            self.washer_carry = None
+            return
+        aperture = obs["proprio"]["gripper"]
+        if carry.held_steps < 6:
+            carry.held_steps = carry.held_steps + 1 if .35 < aperture < .53 else 0
+            return
+        carry.empty_steps = carry.empty_steps + 1 if aperture < .105 else 0
+        if carry.empty_steps < 3:
+            return
+
+        self.washer_carry = None
+        joints = np.asarray(obs["proprio"]["joint_pos"])
+        palm, tool = frames(joints)[4:]
+        if (obs["step"] >= 650 or palm[2] < .13 or tool[2, 2] > -.98
+                or np.max(np.abs(self.commanded - joints)) >= .04):
+            return
+        from .late_empty_retry import checked_leg
+        park = Waypoint(HOME, 1., 7, .20)
+        if checked_leg(self.commanded, park, carry.fixture):
+            self.dropped_washer = palm[:2]
+            self.moves[self.index:] = [park]
+            self.waiting = 0
 
     def resume_washer_scan(self, obs):
         initial_right, expected = self.washer_scan
@@ -2004,6 +2050,7 @@ class FastenerPolicy(Policy):
         return (
             self.initial_right is not None or self.staged_bolt is not None or self.fixture_scan is not None
             or self.nut_stage is not None or self.bore_stage is not None or self.washer_retry_pending
+            or self.dropped_washer is not None
             or self.bolt_retry is not None or self.late_retry_survey is not None
             or self.unreachable_bolt_scan is not None or self.matching_survey is not None or self.matching_source_scan is not None
             or self.matching_polarity_scan is not None or self.matching_pair_scan is not None
@@ -2040,6 +2087,8 @@ class FastenerPolicy(Policy):
         self.matching_size_scan = None
         self.washer_retry_pending = False
         self.washer_scan = None
+        self.washer_carry = None
+        self.dropped_washer = None
         self.mixed_bore = None
         self.tray_nut_search = None
         self.tray_backgrounds = None
@@ -2166,6 +2215,11 @@ class FastenerPolicy(Policy):
         if self.index >= len(self.moves) and self.washer_retry_pending:
             self.moves = self.retry_washer(obs) or self.retry_block_washer(obs)
             self.index = 0
+        if self.index >= len(self.moves) and self.dropped_washer is not None:
+            location = self.dropped_washer
+            self.dropped_washer = None
+            self.moves = self.retry_washer(obs, dropped_near=location)
+            self.index = 0
         if self.index >= len(self.moves) and self.unreachable_bolt_scan is not None:
             self.moves = self.resume_unreachable_bolt_scan(obs)
             self.index = 0
@@ -2183,6 +2237,8 @@ class FastenerPolicy(Policy):
             self.index = 0
         if self.index >= len(self.moves):
             return action(ZERO, self.gripper)
+        if self.washer_carry is not None:
+            self.check_washer_carry(obs)
         target = self.moves[self.index]
         if target.late_retry_pickup is not None:
             aperture = obs["proprio"]["gripper"]
@@ -2270,6 +2326,8 @@ class FastenerPolicy(Policy):
             self.matching_size_scan = None
             self.washer_retry_pending = False
             self.washer_scan = None
+            self.washer_carry = None
+            self.dropped_washer = None
             self.mixed_bore = None
             self.tray_nut_search = None
             self.tray_backgrounds = None
