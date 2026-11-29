@@ -1079,6 +1079,13 @@ class FastenerPolicy(Policy):
                 return survey
         _, sources = locate_fixture_sources(obs, hint, parked_images=retry.parked_images)
         bolt = sources.get("bolt")
+        if use_opposite and center[1] < -.425:
+            # Test both directions when a distant center offset may have caused a head pinch.
+            _, forward = locate_fixture_sources(obs, (center, heading), parked_images=retry.parked_images)
+            same_direction = forward.get("bolt")
+            if (same_direction is not None and np.linalg.norm(same_direction.center[:2] - center) < .040
+                    and (bolt is None or same_direction.error + .20 < bolt.error)):
+                bolt = same_direction
         if (bolt is None or np.linalg.norm(bolt.center[:2] - center) > .060
                 or fixture_clearance(pickup.fixture, bolt.center[:2]) < .055):
             return []
