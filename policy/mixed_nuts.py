@@ -6,10 +6,10 @@ import re
 import numpy as np
 
 from . import fasteners as arm
+from . import mixed_bolts
 from .fixture_vision import SourcePose, fit_part, silhouettes
 from .goal_vision import (M30_POCKET_MODEL, coarse_nut_source, observed_scene, seat_evidence,
                           source_masks)
-from .mixed_bolts import park
 from .tray_nut import NUT_MODELS, nut_silhouette_errors, tray_goal_size
 from .vision import decode, neutral_foreground, wrist_camera
 
@@ -182,7 +182,7 @@ def finish(policy, obs, state):
         earlier = strong or state.previous
         origin = viewpoint if strong is not None else state.viewpoint
         return survey(q, replace(state, angle=state.angle + 1, previous=earlier, viewpoint=origin))
-    restore = park(q)
+    restore = mixed_bolts.park(q)
     if not restore:
         return [], None
     if state.phase == "tray_scan":
