@@ -554,7 +554,8 @@ def lay_bolt_flat(q, source, priors, resting_height=.010):
         set_down_axis = flat_axis
         drop = grip
         lift = .017
-        depth = .137
+        # Lower the pads for a better pinch on distant bolts lying flat on the table.
+        depth = .132 if source.center[1] < -.40 else .137
     for x, y in ((.525, -.29), (.548, -.26), (.565, -.35)):
         # Put the leaning bolt on its side in the free area beside the fixture.
         flat_center = np.array([x, y, TABLE + resting_height])
