@@ -17,7 +17,8 @@ from .goal_vision import (M16_BORE_MODEL, M30_POCKET_MODEL, SeatModel, alternate
                           locate_surveyed_bolt, locate_surveyed_nut, observed_scene, opposite_bolt_fit,
                           paired_long_bolt_survey_point, separated_bolt_survey_angles, source_masks)
 from .held_nut import HeldNutModel
-from .mixed_goals import confirm_mixed_bore, fit_mixed_bolt_survey, identify_mixed_washer_bore
+from .mixed_goals import (confirm_mixed_bore, fit_mixed_bolt_survey, fit_reversed_mixed_bolt,
+                          identify_mixed_washer_bore)
 from .nut_yaw import held_nut_yaw
 from .release_model import RELEASE_ADJUSTMENTS, ReleaseModel, release_features
 from .tray_nut import (TrayNutSearch, confirm_flat_nut_from_fixed_views, confirm_staged_flat_nut, confirm_tray_nut,
@@ -794,7 +795,23 @@ class FastenerPolicy(Policy):
         mixed = self.mixed_bore
         self.mixed_bore = None
         if mixed.initial_view:
-            source = fit_mixed_bolt_survey(obs, mixed)
+            previous = mixed.initial_heading
+            if previous is not None:
+                source = fit_reversed_mixed_bolt(obs, mixed)
+                if (source is None or np.linalg.norm(source.center[:2] - previous.center[:2]) >= .014
+                        or source.rotation[:, 0] @ previous.rotation[:, 0] < .94):
+                    return []
+                source = min((source, previous), key=lambda pose: pose.error)
+            else:
+                source = fit_mixed_bolt_survey(obs, mixed)
+                if source is None:
+                    reversed_fit = fit_reversed_mixed_bolt(obs, mixed)
+                    if reversed_fit is not None and fixture_clearance(mixed.fixture, reversed_fit.center[:2]) >= .065:
+                        view = centered_survey(self.commanded, mixed.bolt.center, .25,
+                                               ([.44, -.52], [.83, -.04]), yaw=-pi / 3)
+                        if view:
+                            self.mixed_bore = replace(mixed, initial_heading=reversed_fit)
+                            return view
             if source is None or fixture_clearance(mixed.fixture, source.center[:2]) < .065:
                 return []
             builder = PathBuilder(self.commanded)

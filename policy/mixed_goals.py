@@ -8,8 +8,8 @@ from scipy import ndimage
 
 from .arm import TABLE
 from .fixture_vision import SourcePose, fit_part, ring, silhouettes
-from .goal_vision import (SeatModel, WASHER_GEOMETRY, bolt_fit_view_count, locate_matching_seats,
-                          observed_scene, source_masks)
+from .goal_vision import (SEATS, SeatModel, WASHER_GEOMETRY, bolt_fit_view_count, locate_matching_seats,
+                          locate_surveyed_bolt, observed_scene, source_masks)
 from .tray_vision import locate_table_washer
 from .vision import Part, cyan, decode, fixture_transform, mask_at, neutral_foreground, wrist_camera
 
@@ -28,6 +28,7 @@ class MixedWasherBore:
     close_view: bool = False
     initial_view: bool = False
     washer_empty: bool = False
+    initial_heading: SourcePose | None = None
 
 
 def washer_bore_clause(instruction):
@@ -135,6 +136,7 @@ def confirm_mixed_bore(obs, plan):
 
     def consistent(source):
         return (source is not None and np.linalg.norm(source.center - plan.bolt.center) < .042
+                and (plan.initial_heading is None or source.rotation[:, 0] @ plan.bolt.rotation[:, 0] >= .88)
                 and corroborated_bolt(source, plan.seat, views))
 
     if len(seats) == 1:
@@ -177,3 +179,22 @@ def fit_mixed_bolt_survey(obs, plan):
                 and np.linalg.norm(source.center[:2] - plan.washer.center[:2]) >= .075):
             good.append(source)
     return min(good, key=lambda source: source.error, default=None)
+
+
+def fit_reversed_mixed_bolt(obs, plan):
+    if plan.seat.size != 30:
+        return None
+    source = locate_surveyed_bolt(obs, plan.fixture, plan.seat, plan.bolt.center)
+    if (source is None or source.error >= 3.25
+            or np.linalg.norm(source.center[:2] - plan.bolt.center[:2]) >= .032
+            or np.linalg.norm(source.center[:2] - plan.washer.center[:2]) < .090
+            or source.rotation[:, 0] @ plan.bolt.rotation[:, 0] >= -.88):
+        return None
+    for model in SEATS:
+        if model.kind != "bolt" or model.size >= plan.seat.size:
+            continue
+        alternative = locate_surveyed_bolt(obs, plan.fixture, model, source.center)
+        if (alternative is not None and alternative.error < source.error + .60
+                and np.linalg.norm(alternative.center[:2] - source.center[:2]) < .040):
+            return None
+    return source
