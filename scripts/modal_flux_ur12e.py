@@ -124,15 +124,15 @@ def train(steps):
     if (export / "manifest.json").exists():
         raise FileExistsError("the Modal volume already contains an exported FLUX policy")
     output.mkdir(exist_ok=True)
+    ranks = torch.cuda.device_count()
     config = json.loads((source / "train.json").read_text())
     config.update(output_dir=str(output / "run"), steps=steps, frozen_steps=max(1, steps // 15),
                   trunk_warmup_steps=max(1, steps // 5), heads_warmup_steps=max(1, steps // 15),
                   cooldown_start=steps * 8 // 10, cooldown_steps=steps - steps * 8 // 10,
-                  checkpoint_every=steps if steps <= 300 else steps // 3, shard_size=4)
+                  checkpoint_every=steps if steps <= 300 else steps // 3, shard_size=ranks)
     config_path = output / "train.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     env = dict(os.environ, HF_HUB_OFFLINE="1", OMP_NUM_THREADS="1")
-    ranks = torch.cuda.device_count()
     print(f"training on {ranks} x {torch.cuda.get_device_name(0)}", flush=True)
     subprocess.run(["torchrun", f"--nproc_per_node={ranks}", "-m", "flux_action.cli", "train",
                     "--config", str(config_path)], check=True, env=env)
