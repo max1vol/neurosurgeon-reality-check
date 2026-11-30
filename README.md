@@ -74,6 +74,13 @@ modal run --detach scripts/modal_flux_ur12e.py::run_training --steps 3000
 
 The index uses the publisher’s human-teleoperation subset and splits whole episodes by skill. The six arm labels are the next measured joint positions, which approximate the commanded targets. The gripper channel is the logged absolute command. The local composition suite uses separate simulator cases.
 
+Training requests four H100s. Modal rejects every GPU request in a workspace that has no payment method. Check which GPU requests the workspace accepts, and set `RC_FLUX_TRAIN_GPU` to train on a different one. The trainer starts one rank per attached GPU.
+
+```sh
+python scripts/modal_gpu_probe.py
+RC_FLUX_TRAIN_GPU=A100-80GB:2 modal run --detach scripts/modal_flux_ur12e.py::run_training --steps 3000
+```
+
 When training has exported a checkpoint to the Modal volume, run the paired comparison.
 
 ```sh

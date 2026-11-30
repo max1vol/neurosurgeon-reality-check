@@ -1,5 +1,6 @@
 """Run the Reality Check FLUX experiment on Modal."""
 
+import os
 from pathlib import Path
 
 import modal
@@ -20,6 +21,7 @@ train_app = modal.App("reality-check-flux-training")
 disk = modal.Volume.from_name("reality-check-flux-ur12e", create_if_missing=True)
 model_cache = modal.Volume.from_name("reality-check-composed-model-cache", create_if_missing=True)
 MODELS = Path("/model-cache")
+TRAIN_GPU = os.environ.get("RC_FLUX_TRAIN_GPU", "H100:4")
 
 python_image = (
     modal.Image.from_registry("debian:bookworm-slim", add_python="3.12")
@@ -108,12 +110,13 @@ def cache_base():
 
 
 @train_app.function(image=with_sources(cuda_flux_image, simulation=False), volumes={str(CACHE): disk},
-                    gpu="H100:4", cpu=16, memory=65536, timeout=10800)
+                    gpu=TRAIN_GPU, cpu=16, memory=65536, timeout=10800)
 def train(steps):
     import json
-    import os
     import shutil
     import subprocess
+
+    import torch
 
     source = CACHE / "ur12e"
     output = source / f"train-{steps}"
@@ -129,7 +132,9 @@ def train(steps):
     config_path = output / "train.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     env = dict(os.environ, HF_HUB_OFFLINE="1", OMP_NUM_THREADS="1")
-    subprocess.run(["torchrun", "--nproc_per_node=4", "-m", "flux_action.cli", "train",
+    ranks = torch.cuda.device_count()
+    print(f"training on {ranks} x {torch.cuda.get_device_name(0)}", flush=True)
+    subprocess.run(["torchrun", f"--nproc_per_node={ranks}", "-m", "flux_action.cli", "train",
                     "--config", str(config_path)], check=True, env=env)
     subprocess.run(["flux-action", "export-checkpoint", "--checkpoint", str(output / "run" / f"step-{steps}"),
                     "--output", str(export), "--dtype", "bfloat16"], check=True, env=env)
